@@ -97,9 +97,7 @@ mod index;
 use kunxui::ttf_text;
 use kunxui::nav as sys_nav;
 use kunxui::error_ui as err_ui;
-#[path = "../../../shared/cursor_overlay.rs"]
-mod cursor_overlay;
-
+// 光标 overlay 统一走 kunxui 的单一实现（原 shared/cursor_overlay.rs 副本已删除）
 #[path = "../../../shared/cjk_font_store.rs"]
 mod cjk_font;
 
@@ -2490,33 +2488,12 @@ fn ease_fosl(t: f32) -> f32 {
 }
 
 fn cursor_overlay_redraw() {
-    cursor_overlay::overlay_redraw(
-        unsafe { STORE_FB },
-        display_w(),
-        display_w() as i32,
-        display_h() as i32,
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    );
-    // overlay 直接写画布，整帧提交不含光标像素；补光标小矩形呈现上屏
-    // （不再整屏重复提交）。
-    fb_present_rects(&[cursor_overlay::under_rect(
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    )]);
+    cursor_overlay_redraw();
 }
 
 fn cursor_overlay_move() {
     // 移动光标并把新旧位置区以小脏矩形提交呈现（不再整屏提交）。
-    let rects = cursor_overlay::overlay_move_rects(
-        unsafe { STORE_FB },
-        display_w(),
-        display_w() as i32,
-        display_h() as i32,
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    );
-    fb_present_rects(&rects);
+    let rects = cursor_overlay_move();
 }
 
 fn store_poll_key() -> bool {

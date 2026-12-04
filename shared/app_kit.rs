@@ -459,6 +459,16 @@ fn fb_submit_present() {
         syscall3(SYS_IOCTL, FB_FD as usize, FBIO_PRESENT, DAMAGE_BUF.as_ptr() as usize);
         DIRTY_FULL = false;
         DIRTY_COUNT = 0;
+        // 首帧上屏打点：`[boot] first_frame <ms>ms`（只打一次）。
+        if !BOOT_FIRST_PRESENT {
+            BOOT_FIRST_PRESENT = true;
+            if BOOT_T0 != 0 {
+                let ms = now_us().saturating_sub(BOOT_T0) / 1000;
+                print("[boot] first_frame ");
+                print_dec(ms);
+                print("ms\n");
+            }
+        }
     }
 }
 
@@ -493,6 +503,15 @@ pub static mut SHIFT: bool = false;
 pub static mut INPUT_FD: isize = -1;
 /// 输入设备缺失提示是否已展示（恢复后用于清除横幅）。
 pub static mut INPUT_ERR_SHOWN: bool = false;
+
+/// 下一次允许做几何 ioctl 查询的时刻（µs）。见 `poll_input` 的节流说明。
+static mut GEOM_CHECK_AT: u64 = 0;
+
+/// 进程启动计时：`fb_init` 首次调用时记起点，首帧上屏时打印一行
+/// `[boot] first_frame <ms>ms`。配合 `ttf_text` 的 `[perf] font_init <ms>ms`
+/// 可把「应用打开慢」拆成「字体解析」与「其余（ELF 装载/BSS/首帧渲染）」两段。
+static mut BOOT_T0: u64 = 0;
+static mut BOOT_FIRST_PRESENT: bool = false;
 
 /// 触摸手势追踪：按下点与时刻（用于系统导航手势分类）。
 pub static mut TOUCH_PX: i32 = 0;
@@ -650,6 +669,9 @@ pub fn now_date() -> (i32, u32, u32) {
 
 pub fn fb_init() -> bool {
     unsafe {
+        if BOOT_T0 == 0 {
+            BOOT_T0 = now_us();
+        }
         let fd = open(FB_PATH, O_RDWR);
         if fd < 0 {
             return false;
@@ -1472,17 +1494,25 @@ pub fn poll_input() -> PollResult {
     unsafe {
         // 生命周期事件优先于输入分发（TERMINATE 会退出；RESUME 置重绘标记）。
         lifecycle::lc_poll();
+        let now = now_us();
         // 光随指动缓动推进（触摸中 120ms FastOutSlowIn 跟随；离开后回零）。
-        if glass::light_frame(now_us()) {
+        if glass::light_frame(now) {
             LIGHT_ANIM = true;
         }
         if INPUT_FD < 0 {
             INPUT_FD = open(INPUT_PATH, O_RDONLY | O_NONBLOCK);
         }
+        // 几何查询节流：refresh_geometry 要走两次 ioctl（提交待定 resize + 取
+        // 回 DisplayMetrics），而窗口尺寸变化是低频事件。原先每帧查询纯属浪费，
+        // 现限制到 200ms 一次——首次调用必然执行，不影响启动时拿到正确尺寸。
+        let check_geom = now >= GEOM_CHECK_AT;
+        if check_geom {
+            GEOM_CHECK_AT = now.saturating_add(200_000);
+        }
         let mut res = PollResult {
             tap: None,
             moved: false,
-            resized: refresh_geometry(),
+            resized: if check_geom { refresh_geometry() } else { false },
             key: KeyAction::None,
             nav: NavAction::None,
         };

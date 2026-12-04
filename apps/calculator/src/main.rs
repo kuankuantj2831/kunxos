@@ -15,16 +15,14 @@
 #![allow(static_mut_refs)]
 #![allow(dead_code)]
 
+use kunxui::{cursor_overlay_move, cursor_overlay_redraw};
 use kunxui::ttf_text;
 // 共享系统导航（底部导航栏 / 全面屏手势）。
 use kunxui::nav as sys_nav;
 // 共享错误提示状态（横幅绘制见 draw_error_banner）。
 use kunxui::error_ui as err_ui;
 // 共享光标 overlay 快速路径（鼠标移动不整屏重绘）。
-#[path = "../../../shared/cursor_overlay.rs"]
-mod cursor_overlay;
-
-
+// 光标 overlay 统一走 kunxui 的单一实现（原 shared/cursor_overlay.rs 副本已删除）
 // ==================== 系统调用号（AArch64 asm-generic） ====================
 
 const SYS_READ: usize = 63;
@@ -970,34 +968,13 @@ fn render() {
 fn redraw() {
     render();
     flip();
-    cursor_overlay::overlay_redraw(
-        unsafe { FB_PTR },
-        unsafe { FB_STRIDE_PX },
-        unsafe { FB_W } as i32,
-        unsafe { FB_H } as i32,
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    );
-    // overlay 直接写画布，flip 的整屏提交不含光标像素；补光标小矩形呈现
-    // 上屏即可（不再整屏重复提交）。
-    fb_present_rects(&[cursor_overlay::under_rect(
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    )]);
+    cursor_overlay_redraw();
 }
 
 /// 光标移动快速路径：只更新光标小区域，不重绘整屏。
 fn cursor_move() {
     // 移动光标并把新旧位置区以小脏矩形提交呈现（不再整屏提交）。
-    let rects = cursor_overlay::overlay_move_rects(
-        unsafe { FB_PTR },
-        unsafe { FB_STRIDE_PX },
-        unsafe { FB_W } as i32,
-        unsafe { FB_H } as i32,
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    );
-    fb_present_rects(&rects);
+    cursor_overlay_move();
 }
 
 /// 系统导航栏（三键 / 手势指示条，按当前模式绘制在屏幕底部，液态玻璃底）。

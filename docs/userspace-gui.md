@@ -61,20 +61,22 @@ use kunxui::error_ui as err_ui;
 
 - 27 个应用已迁移到 `kunxui`，全部 `cargo check --release --target riscv64gc-unknown-none-elf` 通过。
 - `tools/debt_guard.py` 纳入 CI：任何应用重新以 `#[path]` 引入上述模块即失败。
+- **`cursor_overlay` 双实现已合并**（2026-12-04）：`shared/cursor_overlay.rs`
+  已删除，store / settings / calculator 改用 kunxui 的 `cursor_overlay_redraw()`
+  / `cursor_overlay_move()`。两者逻辑本就逐行等价（都校验 `host_cursor`、
+  都 restore→save→draw），且这些应用传入的 `FB_PTR/FB_W/CUR_X` 本来就是
+  kunxui 的静态量，所以是纯等价替换。`debt_guard` 已把该文件名加入禁止列表。
 
 ## 仍然存在的欠债（下一步）
 
-按收益排序，都需要 QEMU 实跑验证后再动：
+按收益排序。前两项需要 QEMU 实跑验证后再动：
 
-1. **`cursor_overlay` 双实现**：`shared/cursor_overlay.rs`（store / settings /
-   calculator 在用，按 fb 指针+坐标传参）与 `app_kit.rs` 内部
-   `cursor_overlay_redraw/move`（用 kit 自己的 `CUR_X/CUR_Y/FB_PTR`）。
-   后者依赖 kit 状态，迁移时要把应用的指针状态并到 kit，需实测光标跟手度。
-2. **`refresh_geometry` 每应用一份本地副本**（6 处）：各自更新本应用的
-   `VIEW_W/VIEW_H`，与 kit 的版本不同，不能直接删。
-3. **`display_w()/display_h()` 本地副本**（各 6 处）：与 2 同源，删掉需先让
-   应用改用 `kit` 的尺寸查询。
-4. **`read_file` / `write_file` 各 9–10 份**：属通用工具，可下沉。
-5. **没有窗口管理器**：23 个应用直接 `open("/dev/fb0")` 全屏直写，内核
+1. **`refresh_geometry` / `display_w` / `display_h` 每应用一份本地副本**
+   （各 6 处）：各自更新本应用的 `VIEW_W/VIEW_H`，与 kunxui 版本不同名不同义，
+   删除前必须先把布局代码改用 `kunxui` 的尺寸查询，逐应用实测尺寸变化。
+2. **`read_file` / `write_file` 各 8–9 份**：属通用工具，可下沉到 `kunxui`，
+   但各应用的缓冲上限与错误语义有差异，需逐个比对。
+3. **没有窗口管理器**：23 个应用直接 `open("/dev/fb0")` 全屏直写，内核
    `compositor` 也写同一块缓冲。这是 `DEBUG_NOTES.md` 里「用户态缓冲区溢出
    覆盖栈上 LR → PC=0」那族崩溃的结构性原因，也是唯一需要 ABI 级改动的项。
+

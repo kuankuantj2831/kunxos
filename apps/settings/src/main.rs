@@ -23,15 +23,14 @@
 #![allow(dead_code)]
 
 
+use kunxui::{cursor_overlay_move, cursor_overlay_redraw};
 use kunxui::ttf_text;
 // 共享系统导航（导航方式切换 + 底部导航栏/手势）。
 use kunxui::nav as sys_nav;
 // 共享错误提示状态（横幅绘制见 draw_toast）。
 use kunxui::error_ui as err_ui;
 // 共享光标 overlay 快速路径（鼠标移动不整屏重绘）。
-#[path = "../../../shared/cursor_overlay.rs"]
-mod cursor_overlay;
-
+// 光标 overlay 统一走 kunxui 的单一实现（原 shared/cursor_overlay.rs 副本已删除）
 // 共享时区数据库（日期与时间页）。
 #[path = "../../../shared/tz.rs"]
 mod sys_tz;
@@ -550,19 +549,7 @@ pub(crate) fn full_redraw_transition(e: f32, push: bool) {
     draw_nav_bar();
     draw_toast();
     flip();
-    cursor_overlay::overlay_redraw(
-        unsafe { FB_PTR },
-        unsafe { FB_STRIDE_PX },
-        unsafe { FB_W } as i32,
-        unsafe { FB_H } as i32,
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    );
-    // 转场帧 flip 的提交不含 overlay 光标像素：补光标小矩形呈现上屏。
-    fb_present_rects(&[cursor_overlay::under_rect(
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    )]);
+    cursor_overlay_redraw();
 }
 
 /// 把 back buffer 以 LUT 缩放后拷贝到显存（亮度/反色/高对比度即时生效）。
@@ -1359,20 +1346,7 @@ fn full_redraw() {
     draw_nav_bar();
     draw_toast();
     flip();
-    cursor_overlay::overlay_redraw(
-        unsafe { FB_PTR },
-        unsafe { FB_STRIDE_PX },
-        unsafe { FB_W } as i32,
-        unsafe { FB_H } as i32,
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    );
-    // overlay 直接写画布，flip 的整屏提交不含光标像素；补一次光标小矩形
-    // 呈现即可上屏（不再整屏重复提交）。
-    fb_present_rects(&[cursor_overlay::under_rect(
-        unsafe { CUR_X },
-        unsafe { CUR_Y },
-    )]);
+    cursor_overlay_redraw();
 }
 
 /// 系统导航栏（三键 / 手势指示条，按当前模式绘制在屏幕底部，液态玻璃底）。
@@ -1508,15 +1482,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         if res.moved {
             // 指针移动：overlay 快速路径只更新光标小区域，并把新旧位置区
             // 以小脏矩形提交呈现（不再整屏提交 —— 整屏拷贝是移动卡顿根源）。
-            let rects = cursor_overlay::overlay_move_rects(
-                unsafe { FB_PTR },
-                unsafe { FB_STRIDE_PX },
-                unsafe { FB_W } as i32,
-                unsafe { FB_H } as i32,
-                unsafe { CUR_X },
-                unsafe { CUR_Y },
-            );
-            fb_present_rects(&rects);
+            cursor_overlay_move();
         }
         if poll_key() {
             print("[settings] ESC → 退出

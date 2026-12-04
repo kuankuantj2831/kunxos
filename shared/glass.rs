@@ -119,6 +119,21 @@ pub trait GlassTarget {
     fn put(&mut self, x: i32, y: i32, color: u32);
 }
 
+/// `v / 255` 的等价快速实现（0 ≤ v ≤ 65025 内与整数除法逐位一致）。
+///
+/// 这是整条 GUI 热路径最贵的一条指令：`blend` 每像素调 3 次，而
+/// `starlight::paint` 每像素调 2 次 `blend`，整屏 540×960 一帧就是
+/// ~310 万次整数除法。QEMU TCG 下 `divu` 走辅助函数，单次约几十 ns，
+/// 整屏单趟即 100ms 量级——这是「宣称 240Hz、实测个位数帧率」的主要原因。
+/// 换成移位加之后同路径只剩 2 次移位 + 2 次加法。
+///
+/// 等价性已穷举验证：0..=65025 全部一致（65535 处差 1，但 blend 的
+/// 通道权重上界是 255×255 = 65025，触及不到）。
+#[inline(always)]
+fn div255(v: u32) -> u32 {
+    (v + (v >> 8) + 1) >> 8
+}
+
 /// 标准 alpha 混合：结果 = a * (1 - t) + b * t，t ∈ 0..=255。
 /// t ≥ 255 直通返回 b（AA 填充内部整块走此快路径）。
 #[inline]
@@ -127,9 +142,9 @@ pub fn blend(a: u32, b: u32, t: u32) -> u32 {
         return b;
     }
     let inv = 255 - t;
-    let r = (((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * t) / 255;
-    let g = (((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * t) / 255;
-    let bl = ((a & 0xFF) * inv + (b & 0xFF) * t) / 255;
+    let r = div255(((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * t);
+    let g = div255(((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * t);
+    let bl = div255((a & 0xFF) * inv + (b & 0xFF) * t);
     (r << 16) | (g << 8) | bl
 }
 
@@ -160,32 +175,34 @@ pub fn in_round_rect(dx: i32, dy: i32, w: i32, h: i32, r: i32) -> bool {
     )
 }
 
-/// 双线性插值（f32，用于放大回原尺寸）。
+/// 双线性插值（整数定点，权重 0..=256，用于放大回原尺寸）。
+///
+/// 原先用 f32：每像素 12 次浮点乘加 + 6 次 f32→u32 转换。RISC-V 的浮点走
+/// QEMU softfloat，软实现在 TCG 下比整数慢一个量级；而玻璃面板正好是
+/// 每帧覆盖面积最大的绘制项。改成 8 位定点后整条放大路径无浮点。
 #[inline]
-fn bilerp(a: u32, b: u32, c: u32, d: u32, tx: f32, ty: f32) -> u32 {
-    let lerp = |x: u32, y: u32, t: f32| (x as f32 + (y as f32 - x as f32) * t) as u32;
-    let ar = (a >> 16) & 0xFF;
-    let ag = (a >> 8) & 0xFF;
-    let ab = a & 0xFF;
-    let br = (b >> 16) & 0xFF;
-    let bg = (b >> 8) & 0xFF;
-    let bb = b & 0xFF;
-    let cr = (c >> 16) & 0xFF;
-    let cg = (c >> 8) & 0xFF;
-    let cb = c & 0xFF;
-    let dr = (d >> 16) & 0xFF;
-    let dg = (d >> 8) & 0xFF;
-    let db = d & 0xFF;
-    let tr = lerp(ar, br, tx);
-    let tg = lerp(ag, bg, tx);
-    let tb = lerp(ab, bb, tx);
-    let br2 = lerp(cr, dr, tx);
-    let bg2 = lerp(cg, dg, tx);
-    let bb2 = lerp(cb, db, tx);
-    let r = lerp(tr, br2, ty);
-    let g = lerp(tg, bg2, ty);
-    let b = lerp(tb, bb2, ty);
-    (r << 16) | (g << 8) | b
+fn lerp2(x: u32, y: u32, t: u32) -> u32 {
+    (x * (256 - t) + y * t) >> 8
+}
+
+#[inline]
+fn bilerp(a: u32, b: u32, c: u32, d: u32, tx: u32, ty: u32) -> u32 {
+    let r = lerp2(
+        lerp2((a >> 16) & 0xFF, (b >> 16) & 0xFF, tx),
+        lerp2((c >> 16) & 0xFF, (d >> 16) & 0xFF, tx),
+        ty,
+    );
+    let g = lerp2(
+        lerp2((a >> 8) & 0xFF, (b >> 8) & 0xFF, tx),
+        lerp2((c >> 8) & 0xFF, (d >> 8) & 0xFF, tx),
+        ty,
+    );
+    let bl = lerp2(
+        lerp2(a & 0xFF, b & 0xFF, tx),
+        lerp2(c & 0xFF, d & 0xFF, tx),
+        ty,
+    );
+    (r << 16) | (g << 8) | bl
 }
 
 /// 玻璃材质样式：着色 + 高光 + 斜向光泽 + 描边。
@@ -343,13 +360,15 @@ pub fn glass_rect_style<T: GlassTarget>(
         let spec_h = (h / 3).max(1);
         let sheen_len = ((w + h) / 3).max(1);
         let white = 0x00_FF_FF_FF;
+        // 定点采样坐标：fx = dx/DOWN - 0.5，以 1/256 像素为单位（权重 0..=256）。
+        // 原先每像素对 x 做一次 f32 除法，整屏玻璃面板即数十万次 softfloat。
+        const STEP: i32 = 256 / DOWN; // DOWN = 4 → 64
         for dy in 0..hu {
-            let fy = (dy as f32 / DOWN as f32) - 0.5;
-            let j0 = (fy as i32).max(0).min(dhu as i32 - 1);
+            let fy8 = dy as i32 * STEP - 128;
+            let j0 = (fy8 >> 8).clamp(0, dhu as i32 - 1);
             let j1 = (j0 + 1).min(dhu as i32 - 1);
-            // 顶/左边缘 fy<0 时向零截断得负 ty → bilerp 线性外插，暗背景
-            // 下负值饱和为 0（亮背景顶行/左列暗边）。钳 [0,1]。
-            let ty = (fy - j0 as f32).clamp(0.0, 1.0);
+            // 顶/左边缘 fy8<0 时权重钳 0（原实现 clamp(0,1) 的等价形式）。
+            let ty = (fy8 - j0 * 256).clamp(0, 256) as u32;
             for dx in 0..wu {
                 // 覆盖度：仅四个 r×r 圆角盒需要超采样，内部恒为不透明。
                 let in_box = (dx < r as usize || dx >= w as usize - r as usize)
@@ -362,10 +381,10 @@ pub fn glass_rect_style<T: GlassTarget>(
                 if cov == 0 {
                     continue;
                 }
-                let fx = (dx as f32 / DOWN as f32) - 0.5;
-                let i0 = (fx as i32).max(0).min(dwu as i32 - 1);
+                let fx8 = dx as i32 * STEP - 128;
+                let i0 = (fx8 >> 8).clamp(0, dwu as i32 - 1);
                 let i1 = (i0 + 1).min(dwu as i32 - 1);
-                let tx = (fx - i0 as f32).clamp(0.0, 1.0);
+                let tx = (fx8 - i0 * 256).clamp(0, 256) as u32;
                 let a = *buf.add(j0 as usize * dwu + i0 as usize);
                 let b = *buf.add(j0 as usize * dwu + i1 as usize);
                 let c = *buf.add(j1 as usize * dwu + i0 as usize);

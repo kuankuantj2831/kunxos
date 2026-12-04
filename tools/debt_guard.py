@@ -26,6 +26,8 @@ APPS = ROOT / "apps"
 MUST_USE_CRATE = {
     "app_kit.rs", "ttf_text.rs", "nav.rs", "error_ui.rs",
     "display.rs", "pixel_buffer.rs", "motion.rs", "lifecycle.rs",
+    # 2026-12-04 已删除：与 kunxui 内部 cursor_overlay_* 是逐行等价的两套实现
+    "cursor_overlay.rs",
 }
 
 PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]*shared/([^"/]+))"\]')
@@ -38,9 +40,19 @@ FN_ALLOWLIST = {
 }
 
 
+def gui_apps():
+    """只统计依赖 kunxui 的应用：测试/探针小工具自带 print 不算债。"""
+    names = set()
+    for cargo in APPS.glob("*/Cargo.toml"):
+        if "kunxui" in cargo.read_text(encoding="utf-8", errors="replace"):
+            names.add(cargo.parent.name)
+    return names
+
+
 def scan():
     violations = []
     fn_locations = defaultdict(list)
+    allowed_apps = gui_apps()
 
     for src in sorted(APPS.glob("*/src/**/*.rs")):
         text = src.read_text(encoding="utf-8", errors="replace")
@@ -50,7 +62,8 @@ def scan():
             if name in MUST_USE_CRATE:
                 violations.append((rel, name, full))
 
-        if "/shared/" not in rel:
+        app = rel.split("/")[1]
+        if "/shared/" not in rel and app in allowed_apps:
             for fn in FN_DEF.findall(text):
                 if fn not in FN_ALLOWLIST:
                     fn_locations[fn].append(rel)
