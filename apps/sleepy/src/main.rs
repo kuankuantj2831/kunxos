@@ -6,10 +6,7 @@
 
 use core::arch::asm;
 use core::panic::PanicInfo;
-#[path = "../../../shared/ttf_text.rs"]
-mod ttf_text;
-
-
+use kunxui::ttf_text;
 const SYS_WRITE: usize = 64;
 const SYS_KILL: usize = 129;
 const SYS_GETPID: usize = 172;

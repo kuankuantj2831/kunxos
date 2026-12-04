@@ -25,9 +25,8 @@
 #[path = "../../../shared/cjk_font_contacts.rs"]
 mod cjk_font;
 
-#[path = "../../../shared/app_kit.rs"]
-mod kit;
-
+// 共享 GUI 层：kunxui 库 crate（原为 #[path] 文本包含，每个应用各编一遍）
+pub use kunxui as kit;
 #[path = "../../../shared/sync/mod.rs"]
 mod sync;
 
@@ -38,7 +37,7 @@ mod app_platform;
 mod local;
 
 use app_platform::{SysFs, SysNet};
-use kit::*;
+use kunxui::*;
 use sync::accounts::MetaStore;
 use sync::model::*;
 use sync::store::Store;
@@ -119,7 +118,7 @@ const DEFAULT_DATA: &str = "Alice\x1F13800000001\nBob\x1F13800000002\nCarol\x1F1
 
 fn write_dat(data: &[u8]) {
     unsafe {
-        let wfd = kit::open(CONTACTS_PATH, O_WRONLY | O_CREAT);
+        let wfd = kunxui::open(CONTACTS_PATH, O_WRONLY | O_CREAT);
         if wfd >= 0 {
             syscall3(SYS_WRITE, wfd as usize, data.as_ptr() as usize, data.len());
             syscall1(SYS_CLOSE, wfd as usize);
@@ -140,7 +139,7 @@ const AVATAR_COLORS: [u32; 8] = [
 
 fn read_dat(buf: &mut [u8]) -> usize {
     unsafe {
-        let fd = kit::open(CONTACTS_PATH, O_RDONLY);
+        let fd = kunxui::open(CONTACTS_PATH, O_RDONLY);
         if fd < 0 {
             return 0;
         }
@@ -655,7 +654,7 @@ fn dial(idx: usize) {
         let nl = c.phone_len.min(30);
         cmd[5..5 + nl].copy_from_slice(&c.phone[..nl]);
         cmd[5 + nl] = b'\n';
-        let fd = kit::open(CMD_PATH, O_WRONLY | O_CREAT);
+        let fd = kunxui::open(CMD_PATH, O_WRONLY | O_CREAT);
         if fd >= 0 {
             syscall3(SYS_WRITE, fd as usize, cmd.as_ptr() as usize, 6 + nl);
             syscall1(SYS_CLOSE, fd as usize);
@@ -1179,8 +1178,8 @@ KeyAction::Char(c) => {
             flip();
             cursor_overlay_redraw();
             dirty = false;
-            kit::font_init_checked();
-            if kit::font_just_refreshed() { dirty = true; }
+            kunxui::font_init_checked();
+            if kunxui::font_just_refreshed() { dirty = true; }
         }
         sleep_ms(16);
     }

@@ -19,9 +19,6 @@
 #[path = "../../../shared/cjk_font_calendar.rs"]
 mod cjk_font;
 
-#[path = "../../../shared/app_kit.rs"]
-mod kit;
-
 #[path = "../../../shared/sync/mod.rs"]
 mod sync;
 
@@ -29,7 +26,10 @@ mod sync;
 mod app_platform;
 
 use app_platform::{SysFs, SysNet};
-use kit::*;
+use kunxui::*;
+// 兼容 `shared/sync/app_platform.rs` 等共享文件里的 `crate::kit::*` 写法：
+// 在 crate root 绑定 kit 别名，等价于原先的 `mod kit;`。
+pub use kunxui as kit;
 use sync::accounts::MetaStore;
 use sync::model::*;
 use sync::store::Store;
@@ -861,8 +861,8 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             flip();
             cursor_overlay_redraw();
             dirty = false;
-            kit::font_init_checked();
-            if kit::font_just_refreshed() { dirty = true; }
+            font_init_checked();
+            if font_just_refreshed() { dirty = true; }
         }
         sleep_ms(16);
     }

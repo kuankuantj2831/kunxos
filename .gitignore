@@ -1,8 +1,6 @@
 # Rust build artifacts
-build/windows/
-build/test-riscv/
-build/host-tools/
-build/runtime-validation/
+# build/ 全部是构建/审计产物，由 make 与测试脚本重建；曾误入库 66 个文件
+/build/
 target/
 **/target/
 
@@ -51,3 +49,6 @@ tools/linux-uapi/
 
 # 运行时状态（QEMU 测试写入）
 rootfs/data/
+
+# 运行时日志（QEMU 测试输出）
+run-logs/

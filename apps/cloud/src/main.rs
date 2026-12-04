@@ -20,10 +20,9 @@
 #[path = "../../../shared/cjk_font_cloud.rs"]
 mod cjk_font;
 
-#[path = "../../../shared/app_kit.rs"]
-mod kit;
-
-use kit::*;
+// 共享 GUI 层：kunxui 库 crate（原为 #[path] 文本包含，每个应用各编一遍）
+pub use kunxui as kit;
+use kunxui::*;
 
 // ==================== 布局与配色（浅色主题） ====================
 
@@ -1629,7 +1628,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
     render();
     flip();
     cursor_overlay_redraw();
-    kit::font_init_checked();
+    kunxui::font_init_checked();
     render();
     flip();
     cursor_overlay_redraw();

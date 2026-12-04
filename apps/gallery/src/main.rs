@@ -15,13 +15,10 @@
 #[path = "../../../shared/cjk_font_gallery.rs"]
 mod cjk_font;
 
-#[path = "../../../shared/app_kit.rs"]
-mod kit;
-
-#[path = "../../../shared/motion.rs"]
-mod motion;
-
-use kit::*;
+// 共享 GUI 层：kunxui 库 crate（原为 #[path] 文本包含，每个应用各编一遍）
+pub use kunxui as kit;
+use kunxui::motion;
+use kunxui::*;
 use motion::{progress, Easing};
 
 // ==================== 布局与配色 ====================
@@ -170,7 +167,7 @@ fn zoom_render(now: u64) -> bool {
 /// 当前转场矩形（打断时续跑的起点）。
 fn zoom_rect() -> (i32, i32, i32, i32) {
     unsafe {
-        let p = progress(ZOOM.t0, ZOOM_DUR, kit::now_us());
+        let p = progress(ZOOM.t0, ZOOM_DUR, kunxui::now_us());
         let e = Easing::Emphasized.eval(p);
         let l = |a: i32, b: i32| a as f32 + (b - a) as f32 * e;
         (
@@ -356,7 +353,7 @@ pub extern "C" fn k_main(argc: usize, argv: *const usize) -> usize {
                         print("[gallery] 打开照片 ");
                         print_dec(i as u64);
                         print("\n");
-                        zoom_open(i, kit::now_us());
+                        zoom_open(i, kunxui::now_us());
                         dirty = true;
                         break;
                     }
@@ -364,7 +361,7 @@ pub extern "C" fn k_main(argc: usize, argv: *const usize) -> usize {
             } else {
                 if back_hit(x, y) {
                     // 返回：共享元素缩回缩略图位（转场中打断则从当前矩形续跑）。
-                    let now = kit::now_us();
+                    let now = kunxui::now_us();
                     let (cx, cy, cw, ch) = if unsafe { ZOOM.active } {
                         zoom_rect()
                     } else {
@@ -405,12 +402,12 @@ pub extern "C" fn k_main(argc: usize, argv: *const usize) -> usize {
             dirty = true;
         }
         // 光随指动：玻璃高光缓动中则重绘。
-        if kit::light_animating() {
+        if kunxui::light_animating() {
             dirty = true;
         }
         if dirty {
             if unsafe { ZOOM.active } {
-                zoom_render(kit::now_us());
+                zoom_render(kunxui::now_us());
             } else {
                 let viewing = unsafe { VIEWING };
                 if viewing == u32::MAX {
@@ -422,8 +419,8 @@ pub extern "C" fn k_main(argc: usize, argv: *const usize) -> usize {
             flip();
             cursor_overlay_redraw();
             dirty = false;
-            kit::font_init_checked();
-            if kit::font_just_refreshed() { dirty = true; }
+            kunxui::font_init_checked();
+            if kunxui::font_just_refreshed() { dirty = true; }
         }
         sleep_ms(16);
     }

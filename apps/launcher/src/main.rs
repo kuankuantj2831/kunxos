@@ -19,19 +19,12 @@
 #![allow(static_mut_refs)]
 #![allow(dead_code)]
 
-#[path = "../../../shared/ttf_text.rs"]
-mod ttf_text;
-
+use kunxui::ttf_text;
 // 共享系统导航（全面屏手势 / 三键虚拟按键）。
-#[path = "../../../shared/nav.rs"]
-mod sys_nav;
-
+use kunxui::nav as sys_nav;
 // 共享运动库（贝塞尔缓动 + 弹簧，docs/animations.md 应用侧实现）。
-#[path = "../../../shared/motion.rs"]
-mod motion;
-
-#[path = "../../../shared/display.rs"]
-mod display;
+use kunxui::motion;
+use kunxui::display;
 static mut ANIMATION_QUALITY: display::AnimationQuality = display::AnimationQuality::new();
 static mut FRAME_TARGET_MILLIHZ: u32 = 240_000;
 
@@ -157,8 +150,7 @@ const PATH_CAP: usize = 96;
 // ==================== 显示参数 ====================
 
 /// 逻辑分辨率（与 displayd / ramfb 默认一致）。
-#[path = "../../../shared/pixel_buffer.rs"]
-mod pixel_buffer;
+use kunxui::pixel_buffer;
 use pixel_buffer::PixelBuffer;
 fn display_w() -> usize { unsafe { FB_W } }
 fn display_h() -> usize { unsafe { FB_H } }

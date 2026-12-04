@@ -38,10 +38,8 @@
 #![allow(dead_code)]
 
 
-#[path = "../../../shared/display.rs"]
-mod display;
-#[path = "../../../shared/pixel_buffer.rs"]
-mod pixel_buffer;
+use kunxui::display;
+use kunxui::pixel_buffer;
 use pixel_buffer::PixelBuffer;
 const INITIAL_PIXELS: usize = 540 * 960;
 static mut VIEW_W: usize = 540;
@@ -69,8 +67,7 @@ fn refresh_geometry() -> bool {
 
 #[path = "../../../kunxpkg/src/sha512.rs"]
 mod sha512;
-#[path = "../../../shared/motion.rs"]
-mod motion;
+use kunxui::motion;
 #[path = "../../../kunxpkg/src/ed25519.rs"]
 mod ed25519;
 #[path = "../../../kunxpkg/src/json.rs"]
@@ -97,15 +94,9 @@ mod index;
 
 // ==================== 共享 UI 模块 ====================
 
-#[path = "../../../shared/ttf_text.rs"]
-mod ttf_text;
-
-#[path = "../../../shared/nav.rs"]
-mod sys_nav;
-
-#[path = "../../../shared/error_ui.rs"]
-mod err_ui;
-
+use kunxui::ttf_text;
+use kunxui::nav as sys_nav;
+use kunxui::error_ui as err_ui;
 #[path = "../../../shared/cursor_overlay.rs"]
 mod cursor_overlay;
 

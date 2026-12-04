@@ -18,10 +18,9 @@
 #[path = "../../../shared/cjk_font_phone.rs"]
 mod cjk_font;
 
-#[path = "../../../shared/app_kit.rs"]
-mod kit;
-
-use kit::*;
+// 共享 GUI 层：kunxui 库 crate（原为 #[path] 文本包含，每个应用各编一遍）
+pub use kunxui as kit;
+use kunxui::*;
 
 // ==================== 系统调用与常量 ====================
 
@@ -103,7 +102,7 @@ static mut CALL_TICK: u32 = 0;
 
 fn read_state() {
     unsafe {
-        let fd = kit::open(STATE_PATH, O_RDONLY);
+        let fd = kunxui::open(STATE_PATH, O_RDONLY);
         if fd < 0 {
             CALL = CallSt::RilDown;
             return;
@@ -184,7 +183,7 @@ fn parse_u64(s: &[u8]) -> u64 {
 
 fn send_cmd(cmd: &[u8]) {
     unsafe {
-        let fd = kit::open(CMD_PATH, O_WRONLY | O_CREAT);
+        let fd = kunxui::open(CMD_PATH, O_WRONLY | O_CREAT);
         if fd >= 0 {
             syscall3(SYS_WRITE, fd as usize, cmd.as_ptr() as usize, cmd.len());
             syscall1(SYS_CLOSE, fd as usize);
@@ -542,8 +541,8 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             flip();
             cursor_overlay_redraw();
             dirty = false;
-            kit::font_init_checked();
-            if kit::font_just_refreshed() { dirty = true; }
+            kunxui::font_init_checked();
+            if kunxui::font_just_refreshed() { dirty = true; }
         }
         sleep_ms(16);
     }
@@ -555,7 +554,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
 fn toggle_speaker() {
     // /dev/audio SET_ROUTE：0 听筒 / 1 扬声器
     unsafe {
-        let fd = kit::open("/dev/audio", O_RDONLY);
+        let fd = kunxui::open("/dev/audio", O_RDONLY);
         if fd >= 0 {
             let new_route = if ROUTE == 1 { 0u32 } else { 1u32 };
             let mut arg = [0u8; 8];

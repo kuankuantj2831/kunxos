@@ -18,14 +18,11 @@
 #![allow(dead_code)]
 
 
-#[path = "../../../shared/app_kit.rs"]
-mod kit;
+// 共享 GUI 层：kunxui 库 crate（原为 #[path] 文本包含，每个应用各编一遍）
+pub use kunxui as kit;
+use kunxui::*;
 
-use kit::*;
-
-#[path = "../../../shared/motion.rs"]
-mod motion;
-
+use kunxui::motion;
 use motion::Easing;
 
 // 共享对话框组件（VIVO OriginOS 风格：居中白卡 + 细分割线 + 文字按钮）。
@@ -139,7 +136,7 @@ static mut SEG_N: usize = 0;
 // ==================== 页面切换转场（P0-2，settings/sms 同款整页滑动） ====================
 
 /// 离场页整帧快照（2MB BSS，与 BACK_BUF 同级）。
-static mut SNAP_BUF: PixelBuffer = PixelBuffer::new(kit::display::MAX_PIXELS, 540 * 960);
+static mut SNAP_BUF: PixelBuffer = PixelBuffer::new(kunxui::display::MAX_PIXELS, 540 * 960);
 /// 转场起始时刻；0 = 无转场。
 static mut TRANS_T0: u64 = 0;
 /// true = 推入（进入子目录/查看器）；false = 弹出（返回上级）。
@@ -170,13 +167,13 @@ fn snapshot_page() {
 fn begin_transition(push: bool) {
     unsafe {
         TRANS_PUSH = push;
-        TRANS_T0 = kit::now_us();
+        TRANS_T0 = kunxui::now_us();
     }
 }
 
 /// 转场是否仍在进行（主循环据此逐帧重绘）。
 fn transition_active() -> bool {
-    unsafe { TRANS_T0 != 0 && kit::now_us() < TRANS_T0 + TRANS_DUR }
+    unsafe { TRANS_T0 != 0 && kunxui::now_us() < TRANS_T0 + TRANS_DUR }
 }
 
 /// 页面转场合成（行级平移 + 快照补底 + 10px 接缝阴影，settings 同款）。
@@ -1730,7 +1727,7 @@ fn render() {
         }
         // 页面转场合成（目标页已画进 BACK_BUF，叠加滑动 + 快照补底）。
         if TRANS_T0 != 0 {
-            let now = kit::now_us();
+            let now = kunxui::now_us();
             let p = motion::progress(TRANS_T0, TRANS_DUR, now);
             compose_transition(Easing::FastOutSlowIn.eval(p));
             if p >= 1.0 {

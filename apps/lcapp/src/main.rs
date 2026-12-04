@@ -20,10 +20,9 @@
 
 // ==================== 共享框架与字体 ====================
 
-#[path = "../../../shared/app_kit.rs"]
-mod kit;
-
-use kit::{
+// 共享 GUI 层：kunxui 库 crate（原为 #[path] 文本包含，每个应用各编一遍）
+pub use kunxui as kit;
+use kunxui::{
     KeyAction, NavAction, LcCallbacks, LcEvent, back_hit, cursor_overlay_move, draw_glass_button,
     draw_gradient_bg, draw_sys_nav, draw_text, draw_title_bar, exit, fb_init, flip, font_init_checked,
     lc_handle_nav, lc_notify_local, lc_request_bg_task, lc_end_bg_task, lc_restore_state,

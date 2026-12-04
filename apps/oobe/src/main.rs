@@ -22,12 +22,8 @@
 #![allow(static_mut_refs)]
 #![allow(dead_code)]
 
-#[path = "../../../shared/ttf_text.rs"]
-mod ttf_text;
-
-#[path = "../../../shared/display.rs"]
-mod display;
-
+use kunxui::ttf_text;
+use kunxui::display;
 fn display_frame_rate() -> u32 {
     let mut bytes = [0u8; display::INFO_BYTES];
     unsafe {
@@ -39,14 +35,9 @@ fn display_frame_rate() -> u32 {
 }
 
 // 共享系统导航（用于主题步骤的导航方式预览）。
-#[path = "../../../shared/nav.rs"]
-mod sys_nav;
-
+use kunxui::nav as sys_nav;
 // 共享错误提示状态（OOBE 无墙钟，用帧计数计时；横幅绘制见 draw_error_banner）。
-#[path = "../../../shared/error_ui.rs"]
-mod err_ui;
-
-
+use kunxui::error_ui as err_ui;
 // 共享 CJK 16x16 点阵字库（GB2312 一级，由 tools/gen_cjk_font.py 生成）。
 #[path = "../../../shared/cjk_font_oobe.rs"]
 mod cjk_font;
@@ -115,8 +106,7 @@ const INPUT_PATH: &str = "/dev/input/event0";
 
 // ==================== 显示参数 ====================
 
-#[path = "../../../shared/pixel_buffer.rs"]
-mod pixel_buffer;
+use kunxui::pixel_buffer;
 use pixel_buffer::PixelBuffer;
 fn display_w() -> usize { unsafe { FB_W } }
 fn display_h() -> usize { unsafe { FB_H } }

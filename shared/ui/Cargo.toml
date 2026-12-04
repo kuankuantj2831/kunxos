@@ -1,0 +1,20 @@
+[package]
+name = "kunxui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "KunxOS 用户态 GUI 公共层：framebuffer、绘制原语、字体、输入、导航"
+
+[dependencies]
+kunxrt = { path = "../runtime", features = ["memory-symbols"] }
+kunxfont = { path = "../font" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[lints.rust]
+unused_unsafe = "allow"
+unsafe_op_in_unsafe_fn = "allow"

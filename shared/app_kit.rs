@@ -11,8 +11,6 @@
 //! - 文本渲染使用 cn.ttf 平滑字体：首次绘制前调用 `ttf_text::font_init()`
 //!   （字体未就绪时文本渲染为空操作）。
 
-use core::arch::asm;
-
 #[path = "ttf_text.rs"]
 pub mod ttf_text;
 

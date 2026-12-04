@@ -24,13 +24,10 @@
 #[path = "../../../shared/cjk_font_sms.rs"]
 mod cjk_font;
 
-#[path = "../../../shared/app_kit.rs"]
-mod kit;
-
-#[path = "../../../shared/motion.rs"]
-mod motion;
-
-use kit::*;
+// 共享 GUI 层：kunxui 库 crate（原为 #[path] 文本包含，每个应用各编一遍）
+pub use kunxui as kit;
+use kunxui::motion;
+use kunxui::*;
 use motion::{PrState, PullRefresh};
 
 mod store;
@@ -88,7 +85,7 @@ static mut PULL: PullRefresh = PullRefresh::new();
 // ==================== 页面切换转场（P0-2，settings 同款整页滑动） ====================
 
 /// 离场页整帧快照（2MB BSS，与 BACK_BUF 同级）。
-static mut SNAP_BUF: PixelBuffer = PixelBuffer::new(kit::display::MAX_PIXELS, 540 * 960);
+static mut SNAP_BUF: PixelBuffer = PixelBuffer::new(kunxui::display::MAX_PIXELS, 540 * 960);
 /// 转场起始时刻；0 = 无转场。
 static mut TRANS_T0: u64 = 0;
 /// true = 推入（列表 → 子页）；false = 弹出（子页 → 列表）。
@@ -174,7 +171,7 @@ fn compose_transition(e: f32) {
 
 fn read_file(path: &str, buf: &mut [u8]) -> usize {
     unsafe {
-        let fd = kit::open(path, O_RDONLY);
+        let fd = kunxui::open(path, O_RDONLY);
         if fd < 0 {
             return 0;
         }
@@ -297,7 +294,7 @@ fn draw_list() {
                 }
             }
             PrState::Loading => {
-                let now = kit::now_us();
+                let now = kunxui::now_us();
                 for d in 0..3usize {
                     let r = 2 + (PULL.loader_phase(now, d) * 3.0) as i32;
                     let cx = display_w() as i32 / 2 + (d as i32 - 1) * 16;
@@ -452,7 +449,7 @@ fn render() {
         }
         // 页面转场合成（目标页已画进 BACK_BUF，叠加滑动 + 快照补底）。
         if TRANS_T0 != 0 {
-            let now = kit::now_us();
+            let now = kunxui::now_us();
             let p = motion::progress(TRANS_T0, TRANS_DUR, now);
             compose_transition(motion::Easing::FastOutSlowIn.eval(p));
             if p >= 1.0 {
@@ -519,7 +516,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         let pull_ok = unsafe {
             VIEW == u32::MAX && TOUCH_PY > LIST_TOP && TOUCH_PY < display_h() as i32 - 96
         };
-        if unsafe { PULL.frame(pull_ok && TOUCH_DOWN, CUR_Y, TOUCH_PY, kit::now_us()) } {
+        if unsafe { PULL.frame(pull_ok && TOUCH_DOWN, CUR_Y, TOUCH_PY, kunxui::now_us()) } {
             dirty = true;
         }
         if unsafe { PULL.just_triggered() } {
@@ -528,7 +525,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             unsafe { PULL.mark_ready(); }
             set_notice("已刷新".as_bytes());
         }
-        if unsafe { PULL.step(kit::now_us()) } {
+        if unsafe { PULL.step(kunxui::now_us()) } {
             dirty = true;
         }
         // 下拉松手不是点击：吞掉本帧 tap。
@@ -541,7 +538,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             dirty = true;
         }
         // 光随指动：玻璃高光缓动中则重绘。
-        if kit::light_animating() {
+        if kunxui::light_animating() {
             dirty = true;
         }
 
@@ -559,7 +556,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                     {
                         unsafe {
                             snapshot_page();
-                            begin_transition(true, kit::now_us());
+                            begin_transition(true, kunxui::now_us());
                             VIEW = 0xFE;
                         }
                         dirty = true;
@@ -572,7 +569,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                         if row >= 0 && (row as usize) < unsafe { CONV_N } {
                             unsafe {
                                 snapshot_page();
-                                begin_transition(true, kit::now_us());
+                                begin_transition(true, kunxui::now_us());
                                 VIEW = row as u32;
                             }
                             print("[sms] 已打开会话\n");
@@ -585,7 +582,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                     if back_hit(x, y) {
                         unsafe {
                             snapshot_page();
-                            begin_transition(false, kit::now_us());
+                            begin_transition(false, kunxui::now_us());
                             VIEW = u32::MAX;
                         }
                         dirty = true;
@@ -602,7 +599,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                     if back_hit(x, y) {
                         unsafe {
                             snapshot_page();
-                            begin_transition(false, kit::now_us());
+                            begin_transition(false, kunxui::now_us());
                             VIEW = u32::MAX;
                         }
                         dirty = true;
@@ -649,7 +646,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                         } else {
                             unsafe {
                                 snapshot_page();
-                                begin_transition(false, kit::now_us());
+                                begin_transition(false, kunxui::now_us());
                                 VIEW = u32::MAX;
                             }
                             dirty = true;
@@ -700,7 +697,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                 if view != u32::MAX {
                     unsafe {
                         snapshot_page();
-                        begin_transition(false, kit::now_us());
+                        begin_transition(false, kunxui::now_us());
                         VIEW = u32::MAX;
                     }
                     dirty = true;
@@ -720,8 +717,8 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             flip();
             cursor_overlay_redraw();
             dirty = false;
-            kit::font_init_checked();
-            if kit::font_just_refreshed() { dirty = true; }
+            kunxui::font_init_checked();
+            if kunxui::font_just_refreshed() { dirty = true; }
         }
         sleep_ms(16);
     }

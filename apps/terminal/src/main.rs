@@ -23,15 +23,9 @@
 #![allow(dead_code)]
 
 
-#[path = "../../../shared/ttf_text.rs"]
-mod ttf_text;
-
-#[path = "../../../shared/nav.rs"]
-mod sys_nav;
-
-#[path = "../../../shared/error_ui.rs"]
-mod err_ui;
-
+use kunxui::ttf_text;
+use kunxui::nav as sys_nav;
+use kunxui::error_ui as err_ui;
 // ==================== 系统调用 ====================
 
 const SYS_READ: usize = 63;
@@ -125,8 +119,7 @@ fn open(path: &str, flags: usize) -> isize {
 
 // ==================== 显示 ====================
 
-#[path = "../../../shared/display.rs"]
-mod display;
+use kunxui::display;
 static mut VIEW_W: usize = 540;
 static mut VIEW_H: usize = 960;
 fn display_w() -> usize { unsafe { VIEW_W } }

@@ -11,10 +11,7 @@
 #![allow(static_mut_refs)]
 
 use core::panic::PanicInfo;
-#[path = "../../../shared/ttf_text.rs"]
-mod ttf_text;
-
-
+use kunxui::ttf_text;
 const SYS_WRITE: usize = 64;
 const SYS_READ: usize = 63;
 const SYS_EXIT: usize = 93;

@@ -15,15 +15,14 @@
 #[path = "../../../shared/cjk_font_video.rs"]
 mod cjk_font;
 
-#[path = "../../../shared/app_kit.rs"]
-mod kit;
-
+// 共享 GUI 层：kunxui 库 crate（原为 #[path] 文本包含，每个应用各编一遍）
+pub use kunxui as kit;
 #[path = "../../../shared/ds.rs"]
 mod ds;
 
 mod ui;
 
-use kit::*;
+use kunxui::*;
 use ds::*;
 
 use kunxrt::syscall::syscall4;
@@ -205,8 +204,8 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             flip();
             cursor_overlay_redraw();
             dirty = false;
-            kit::font_init_checked();
-            if kit::font_just_refreshed() { dirty = true; }
+            kunxui::font_init_checked();
+            if kunxui::font_just_refreshed() { dirty = true; }
         }
         sleep_ms(16);
     }

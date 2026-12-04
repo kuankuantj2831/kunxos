@@ -15,17 +15,11 @@
 #![allow(static_mut_refs)]
 #![allow(dead_code)]
 
-#[path = "../../../shared/ttf_text.rs"]
-mod ttf_text;
-
+use kunxui::ttf_text;
 // 共享系统导航（底部导航栏 / 全面屏手势）。
-#[path = "../../../shared/nav.rs"]
-mod sys_nav;
-
+use kunxui::nav as sys_nav;
 // 共享错误提示状态（横幅绘制见 draw_error_banner）。
-#[path = "../../../shared/error_ui.rs"]
-mod err_ui;
-
+use kunxui::error_ui as err_ui;
 // 共享光标 overlay 快速路径（鼠标移动不整屏重绘）。
 #[path = "../../../shared/cursor_overlay.rs"]
 mod cursor_overlay;
@@ -75,8 +69,7 @@ const BTN_LEFT: u16 = 0x110; // 272
 
 // ==================== 显示参数 ====================
 
-#[path = "../../../shared/display.rs"]
-mod display;
+use kunxui::display;
 static mut VIEW_W: usize = 540;
 static mut VIEW_H: usize = 960;
 fn display_w() -> usize { unsafe { VIEW_W } }
@@ -202,8 +195,7 @@ static mut FB_FD: isize = -1;
 static mut FB_W: usize = 540;
 static mut FB_H: usize = 960;
 static mut FB_STRIDE_PX: usize = 540;
-#[path = "../../../shared/pixel_buffer.rs"]
-mod pixel_buffer;
+use kunxui::pixel_buffer;
 static mut BACK_BUF: pixel_buffer::PixelBuffer = pixel_buffer::PixelBuffer::new(display::MAX_PIXELS, 540 * 960);
 
 /// 计算器状态。
@@ -250,46 +242,11 @@ unsafe fn write_fd(fd: usize, buf: &[u8]) -> usize {
     syscall3(SYS_WRITE, fd, buf.as_ptr() as usize, buf.len())
 }
 
-fn print(s: &str) {
-    unsafe { write_fd(1, s.as_bytes()); }
-}
+// print / print_dec / sleep_ms / now_us 原先在本文件各有一份与 shared/app_kit.rs
+// 逐字相同的副本（全系统共 14 份 print、11 份 print_dec）。现统一用 kunxui 的实现：
+// 唯一差异是 print_dec 参数为 u64（原 u32），调用点自动拓宽，行为不变。
+use kunxui::{now_us, print, print_dec, sleep_ms};
 
-fn print_dec(mut v: u32) {
-    if v == 0 {
-        print("0");
-        return;
-    }
-    let mut buf = [0u8; 12];
-    let mut i = buf.len();
-    while v > 0 {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    unsafe { write_fd(1, &buf[i..]); }
-}
-
-fn sleep_ms(ms: usize) {
-    let mut req = [0u8; 16];
-    let sec = (ms / 1000) as u64;
-    let nsec = ((ms % 1000) * 1_000_000) as u64;
-    req[..8].copy_from_slice(&sec.to_le_bytes());
-    req[8..].copy_from_slice(&nsec.to_le_bytes());
-    unsafe { syscall2(SYS_NANOSLEEP, req.as_ptr() as usize, 0); }
-}
-
-/// 当前时间（微秒，自启动）。
-fn now_us() -> u64 {
-    // 单调钟：RTC 就绪前后墙钟会跳变，时间差判定（动画/超时）必须用
-    // CLOCK_MONOTONIC（黑屏事故同族防御）。
-    let mut tv = [0u8; 16];
-    unsafe {
-        syscall3(113, 1, tv.as_mut_ptr() as usize, 0); // CLOCK_GETTIME, MONOTONIC
-    }
-    let sec = u64::from_le_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
-    let nsec = u64::from_le_bytes([tv[8], tv[9], tv[10], tv[11], tv[12], tv[13], tv[14], tv[15]]);
-    sec * 1_000_000 + nsec / 1_000
-}
 unsafe fn exit(code: usize) -> ! {
     syscall1(SYS_EXIT, code);
     loop {}
@@ -1250,9 +1207,9 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         unsafe { exit(1); }
     }
     print("[calculator] 帧缓冲 ");
-    print_dec(unsafe { FB_W } as u32);
+    print_dec(unsafe { FB_W } as u64);
     print("x");
-    print_dec(unsafe { FB_H } as u32);
+    print_dec(unsafe { FB_H } as u64);
     print(" 已映射\n");
 
     redraw();
@@ -1282,9 +1239,9 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         }
         if let Some((x, y)) = click {
             print("[calculator] 点击 (");
-            print_dec(x as u32);
+            print_dec(x as u64);
             print(",");
-            print_dec(y as u32);
+            print_dec(y as u64);
             print(")\n");
             if back_hit(x, y) {
                 print("[calculator] 返回 -> 退出\n");

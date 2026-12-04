@@ -23,17 +23,11 @@
 #![allow(dead_code)]
 
 
-#[path = "../../../shared/ttf_text.rs"]
-mod ttf_text;
-
+use kunxui::ttf_text;
 // 共享系统导航（导航方式切换 + 底部导航栏/手势）。
-#[path = "../../../shared/nav.rs"]
-mod sys_nav;
-
+use kunxui::nav as sys_nav;
 // 共享错误提示状态（横幅绘制见 draw_toast）。
-#[path = "../../../shared/error_ui.rs"]
-mod err_ui;
-
+use kunxui::error_ui as err_ui;
 // 共享光标 overlay 快速路径（鼠标移动不整屏重绘）。
 #[path = "../../../shared/cursor_overlay.rs"]
 mod cursor_overlay;
@@ -43,9 +37,7 @@ mod cursor_overlay;
 mod sys_tz;
 
 // 共享运动库（贝塞尔缓动 + 弹簧，docs/animations.md 应用侧实现）。
-#[path = "../../../shared/motion.rs"]
-mod motion;
-
+use kunxui::motion;
 // 内部模块。
 mod cfg;
 mod ui;
@@ -126,10 +118,8 @@ pub(crate) const KEY_RIGHTSHIFT: u16 = 54;
 
 // ==================== 显示与布局参数 ====================
 
-#[path = "../../../shared/display.rs"]
-mod display;
-#[path = "../../../shared/pixel_buffer.rs"]
-mod pixel_buffer;
+use kunxui::display;
+use kunxui::pixel_buffer;
 use pixel_buffer::PixelBuffer;
 fn display_w() -> usize { unsafe { FB_W } }
 fn display_h() -> usize { unsafe { FB_H } }

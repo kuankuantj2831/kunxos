@@ -9,6 +9,7 @@ dependencies = [
  "kunxfont",
  "kunxrt",
  "kunxsec",
+ "kunxui",
 ]
 
 [[package]]
@@ -22,3 +23,11 @@ version = "0.1.0"
 [[package]]
 name = "kunxsec"
 version = "0.1.0"
+
+[[package]]
+name = "kunxui"
+version = "0.1.0"
+dependencies = [
+ "kunxfont",
+ "kunxrt",
+]

@@ -15,6 +15,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      # 先跑零依赖的边界检查：共享 GUI 层必须走 kunxui crate，不允许应用
+      # 重新用 #[path] 把共享模块各编一份（见 docs/userspace-gui.md）。
+      - name: Tech-debt guard
+        run: python3 tools/debt_guard.py
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -11,9 +11,18 @@ name = "kunxrt"
 version = "0.1.0"
 
 [[package]]
+name = "kunxui"
+version = "0.1.0"
+dependencies = [
+ "kunxfont",
+ "kunxrt",
+]
+
+[[package]]
 name = "oobe"
 version = "0.1.0"
 dependencies = [
  "kunxfont",
  "kunxrt",
+ "kunxui",
 ]
