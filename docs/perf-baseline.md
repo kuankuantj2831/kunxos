@@ -145,6 +145,10 @@ QEMU 实测后回填 §3 模板。
 - 背景渐变**缓存**：`draw_gradient_bg()` 的结果只依赖 (宽, 高, 调色板)，
   完全可以在首次绘制后缓存，之后每帧退化为一次整屏拷贝。代价是每个应用多
   2MB 静态 BSS，会让 ELF 装载与 BSS 清零略微变慢——需要实测权衡。
+  **（修正）`launcher` 已经这么做了**：`BG_BUF` + `BG_KEY`，调色板不变时
+  `draw_background` 直接 `copy_from_slice` 整屏拷贝。所以桌面背景不是每帧
+  跑 `starlight::paint`；本项只对 `settings` / `oobe` / 其他直接调
+  `draw_gradient_bg` 的应用成立。
 - 全屏应用在**无动画的帧**不应整屏重绘；当前 `mark_dirty` 脏区能力已有，
   但不少应用在交互帧仍走整屏路径。
 
