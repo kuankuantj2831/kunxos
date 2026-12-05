@@ -28,6 +28,13 @@ use kunxui::display;
 static mut ANIMATION_QUALITY: display::AnimationQuality = display::AnimationQuality::new();
 static mut FRAME_TARGET_MILLIHZ: u32 = 240_000;
 
+/// 启动计时：`k_main` 入口记起点，首帧上屏时打印 `[boot] first_frame <ms>ms`。
+///
+/// launcher 有自带的 `fb_init`（不用 kunxui 那版），所以 kunxui 里的同名打点
+/// 对桌面不生效——桌面这条线必须自己记，否则「打开慢」永远只能靠猜。
+static mut BOOT_T0: u64 = 0;
+static mut BOOT_FRAME_LOGGED: bool = false;
+
 fn refresh_display_target() {
     unsafe {
         let mut data = [0u8; display::INFO_BYTES];
@@ -8752,6 +8759,9 @@ fn boot_run() {
 
 #[no_mangle]
 pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
+    unsafe {
+        BOOT_T0 = now_us();
+    }
     // 门控文件复位为放行态：launcher 是门控创建者，自身 font_init 不应等待；
     // 也避免上次异常退出残留 "0" 导致死等。
     app_launch::gate_reset();
@@ -8779,8 +8789,12 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
     // 若字体未就绪，文本管线自动回退内置点阵字库（ttf_glyph / ttf_glyph_px →
     // draw_bitmap_scaled），桌面仍可靠渲染。
     // 注：内核侧启动画面 logo 由内核绘制，淡出由本应用首帧后的 splash_fade() 触发。
+    let font_t0 = now_us();
     ttf_text::font_init_launcher();
     print("[launcher] font_init done (launcher-cn + launcher-bold)\n");
+    print("[boot] font_init ");
+    print_dec(((now_us() - font_t0) / 1000) as u32);
+    print("ms\n");
     // 读取桌面应用图标贴图（tools/make_icons.py 生成，随 rootfs 以
     // /share/app_icons.rgba 提供）。缺失/长度不符时 install 返回 false，
     // 图标回退程序化几何绘制，桌面仍可靠渲染。
@@ -9210,6 +9224,15 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         if unsafe { NEEDS_REDRAW } {
             render_frame();
             flip();
+            unsafe {
+                // 首帧上屏：把「打开慢」拆成 字体/图标加载 与 首帧渲染 两段。
+                if !BOOT_FRAME_LOGGED && BOOT_T0 != 0 {
+                    BOOT_FRAME_LOGGED = true;
+                    print("[boot] first_frame ");
+                    print_dec(((now_us() - BOOT_T0) / 1000) as u32);
+                    print("ms\n");
+                }
+            }
             // 整屏重绘后，把光标以 overlay 形式画回显存 FB（小脏区 present）。
             draw_cursor_overlay();
             unsafe {

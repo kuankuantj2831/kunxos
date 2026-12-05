@@ -30,7 +30,13 @@ pub fn note_frame() {
         }
         let dt = now.saturating_sub(WINDOW_START_US);
         if dt >= 1_000_000 {
-            if dt > 0 {
+            // 只在一秒窗口里确实连续上屏（≥4 帧）时才刷新 FPS。
+            //
+            // 空闲桌面上只有时钟在走，每秒上屏 1 次；照公式算出来就是 1~2，
+            // 于是系统信息里长期显示「2 帧」——这正是「明明说支持 240Hz、
+            // 实际只有两三帧」这个印象的来源之一，它量的是「上屏次数」，
+            // 不是「能不能画」。动画/滑动期间帧数充足，读数照常反映真实值。
+            if dt > 0 && WINDOW_FRAMES >= 4 {
                 FPS_VAL = (WINDOW_FRAMES.saturating_mul(1_000_000) / dt) as u32;
             }
             WINDOW_START_US = now;
@@ -39,24 +45,34 @@ pub fn note_frame() {
         WINDOW_FRAMES += 1;
 
         // 帧间隔采样（全局：内核动画路径 + 应用直绘路径都经 present()）
+        //
+        // >100ms 的间隔归类为「空闲」而不是「掉帧」：桌面静止时只有时钟在走，
+        // 每秒才上屏一次，用 12ms 阈值去判会把 100% 的样本都记成掉帧
+        // （实测 120 个样本里 116 个如此）。这类间隔不代表「画得慢」，混进
+        // min/avg/p95 还会把真正活动帧的分布整个盖住，所以单独计数、不进
+        // 统计。判断「画得动吗」要看直绘渲染耗时那一项。
         if FS_LAST_PRESENT_US != 0 {
             let iv = now.saturating_sub(FS_LAST_PRESENT_US);
-            if iv < FS_MIN {
-                FS_MIN = iv;
-            }
-            if iv > FS_MAX {
-                FS_MAX = iv;
-            }
-            FS_SUM += iv;
-            if iv > FS_DROP_US {
-                FS_DROPS += 1;
-            }
-            if iv > FS_SPIKE_US {
-                FS_SPIKES += 1;
-            }
-            if FS_N < FS_WINDOW {
-                FS_SAMPLES[FS_N] = iv;
-                FS_N += 1;
+            if iv > FS_IDLE_US {
+                FS_IDLE += 1;
+            } else {
+                if iv < FS_MIN {
+                    FS_MIN = iv;
+                }
+                if iv > FS_MAX {
+                    FS_MAX = iv;
+                }
+                FS_SUM += iv;
+                if iv > FS_DROP_US {
+                    FS_DROPS += 1;
+                }
+                if iv > FS_SPIKE_US {
+                    FS_SPIKES += 1;
+                }
+                if FS_N < FS_WINDOW {
+                    FS_SAMPLES[FS_N] = iv;
+                    FS_N += 1;
+                }
             }
         }
         FS_LAST_PRESENT_US = now;
@@ -115,6 +131,8 @@ const FS_WINDOW: usize = 64;
 const FS_REPORT_EVERY: u64 = 120;
 const FS_DROP_US: u64 = 12_000;
 const FS_SPIKE_US: u64 = 20_000;
+/// 超过该间隔视为「空闲未上屏」而非「掉帧」：桌面静止时每秒只上屏一次。
+const FS_IDLE_US: u64 = 100_000;
 const T2F_WINDOW_US: u64 = 33_333;
 
 static mut FS_LAST_PRESENT_US: u64 = 0;
@@ -125,6 +143,7 @@ static mut FS_SUM: u64 = 0;
 static mut FS_SAMPLES: [u64; FS_WINDOW] = [0; FS_WINDOW];
 static mut FS_N: usize = 0;
 static mut FS_DROPS: u64 = 0;
+static mut FS_IDLE: u64 = 0;
 static mut FS_SPIKES: u64 = 0;
 static mut FS_RENDER_SUM: u64 = 0;
 static mut FS_RENDER_MAX: u64 = 0;
@@ -186,6 +205,7 @@ pub fn poll_report() {
         let max = FS_MAX;
         let sum = FS_SUM;
         let drops = FS_DROPS;
+        let idle = FS_IDLE;
         let spikes = FS_SPIKES;
         let rn = FS_RENDER_N;
         let rsum = FS_RENDER_SUM;
@@ -209,6 +229,7 @@ pub fn poll_report() {
         FS_SAMPLES = [0; FS_WINDOW];
         FS_N = 0;
         FS_DROPS = 0;
+        FS_IDLE = 0;
         FS_SPIKES = 0;
         FS_RENDER_SUM = 0;
         FS_RENDER_MAX = 0;
@@ -249,6 +270,8 @@ pub fn poll_report() {
         crate::print_dec(drops);
         crate::uart_send_str(" 尖峰(>20ms)=");
         crate::print_dec(spikes);
+        crate::uart_send_str(" 空闲(>100ms)=");
+        crate::print_dec(idle);
         if rn > 0 {
             crate::uart_send_str(" 直绘渲染(avg=");
             crate::print_dec(rsum / rn);
