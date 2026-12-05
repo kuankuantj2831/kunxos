@@ -441,11 +441,16 @@ pub fn aslr_pages(max_pages: u32) -> usize {
 ///   物理页（同样只读映射）；引用计数经 `cow_share` 计入父+子。任一进程
 ///   首次写入触发 permission fault，由 `cow_break` 复制出新页。
 ///
-/// 返回 `(总映射数, 实际拷贝页数)`（COW 下拷贝数恒为 0，供启动计时统计）。
-fn copy_address_space(parent_pid: u32, child_pt: &mut vm::ProcPageTable) -> (usize, usize) {
+/// 返回 `(总映射数, 实际拷贝页数, 未落地预留页数)`（COW 下拷贝数恒为 0）。
+///
+/// 「预留页」= 已 mmap/brk 但从未访问过的页（`LAZY_PAGE`）：它们没有物理页、
+/// 也没有页表项，但占记录表一条。这个数字直接决定 fork 的成本，也是
+/// 「按容量 mmap、按真实长度使用」这类浪费的度量。
+fn copy_address_space(parent_pid: u32, child_pt: &mut vm::ProcPageTable) -> (usize, usize, usize) {
     let count = unsafe { PROCESSES[parent_pid as usize].pt.count };
     let copied = 0usize;
     let mut shared = 0usize;
+    let mut lazy = 0usize;
     for i in 0..count {
         let p = unsafe { PROCESSES[parent_pid as usize].pt.user_pages[i] };
         if p.paddr == vm::LAZY_PAGE {
@@ -454,6 +459,7 @@ fn copy_address_space(parent_pid: u32, child_pt: &mut vm::ProcPageTable) -> (usi
             if !child_pt.reserve_page(p.vaddr, p.flags) {
                 continue;
             }
+            lazy += 1;
             continue;
         }
         if vm::is_user_ro(p.flags) && !vm::is_cow(p.flags) {
@@ -476,7 +482,9 @@ fn copy_address_space(parent_pid: u32, child_pt: &mut vm::ProcPageTable) -> (usi
                 // 父页降级失败（页表 OOM）：保持父页 RW，子进程该页的
                 // COW 映射也会失败并被跳过 → 子进程访问时 SIGSEGV，
                 // 不会出现父子权限不一致的共享写穿。
-                if !vm::map_page_in(parent.pt.ttbr0, rec.vaddr, rec.paddr, vm::cow_pte_flags(cow_flags)) {
+                // 批量建映射期间不刷 TLB（本函数末尾统一刷一次）：
+                // 逐页 sfence.vma 在上千页的 fork 上是主要成本。
+                if !vm::map_page_in_raw(parent.pt.ttbr0, rec.vaddr, rec.paddr, vm::cow_pte_flags(cow_flags)) {
                     continue;
                 }
                 rec.flags = cow_flags;
@@ -485,11 +493,12 @@ fn copy_address_space(parent_pid: u32, child_pt: &mut vm::ProcPageTable) -> (usi
         // 2) 引用计数计入父+子
         allocator::cow_share(p.paddr);
         // 3) 子进程复用同一物理页（只读映射 + COW 记录）
-        if !child_pt.add_page_with_pte(
+        if !child_pt.add_page_with_pte_flush(
             p.vaddr,
             p.paddr,
             p.flags | vm::FLAG_COW,
             vm::cow_pte_flags(p.flags | vm::FLAG_COW),
+            false,
         ) {
             allocator::unshare_page(p.paddr);
             continue;
@@ -497,7 +506,15 @@ fn copy_address_space(parent_pid: u32, child_pt: &mut vm::ProcPageTable) -> (usi
         shared += 1;
     }
     let _ = shared;
-    (count, copied)
+    // 批量建映射收尾：本次改了父进程（降级只读）与子进程（新映射）两侧页表，
+    // 统一刷一次全量 TLB。**必须在此之前不使用用户地址翻译**：本函数只写
+    // 页表与内核记录，不触碰用户内存。
+    // 漏掉这次刷新 = 父进程用旧的可写 TLB 项直接写入共享页 → COW 失效、
+    // 子进程看到被父进程改掉的画面，且极难复现（要看 TLB 是否命中）。
+    if count > 0 {
+        vm::flush_tlb_all();
+    }
+    (count, copied, lazy)
 }
 
 /// 用已复制好的地址空间创建子进程，返回 (子 pid, 子页表根)。
@@ -722,7 +739,7 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize) -> i32 {
             return -1;
         }
     };
-    let (total_pages, copied_pages) = copy_address_space(parent_pid, &mut child_pt);
+    let (total_pages, copied_pages, lazy_pages) = copy_address_space(parent_pid, &mut child_pt);
     let (child_pid, child_ttbr0) = create_child_process(parent_pid, pid, &mut child_pt);
     if child_pid == u32::MAX {
         // 子进程创建失败：回收已复制的子地址空间（用户数据页 + 私有页表
@@ -753,6 +770,8 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize) -> i32 {
         crate::print_dec(child_pid as u64);
         crate::uart_send_str(" 页数(total=");
         crate::print_dec(total_pages as u64);
+        crate::uart_send_str(",预留=");
+        crate::print_dec(lazy_pages as u64);
         crate::uart_send_str(",拷贝=");
         crate::print_dec(copied_pages as u64);
         crate::uart_send_str(") 耗时=");

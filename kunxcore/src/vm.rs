@@ -574,6 +574,21 @@ impl ProcPageTable {
         record_flags: MapFlags,
         pte_flags: MapFlags,
     ) -> bool {
+        self.add_page_with_pte_flush(vaddr, paddr, record_flags, pte_flags, true)
+    }
+
+    /// 同 [`add_page_with_pte`]，`flush=false` 时不做 TLB 刷新。
+    ///
+    /// fork 一次要建上千条映射，逐页 `sfence.vma` 是主要成本；调用方须在
+    /// 全部完成后统一 `flush_tlb_all()`（或切 TTBR0）再返回用户态。
+    pub fn add_page_with_pte_flush(
+        &mut self,
+        vaddr: VirtAddr,
+        paddr: PhysAddr,
+        record_flags: MapFlags,
+        pte_flags: MapFlags,
+        flush: bool,
+    ) -> bool {
         if !user_va_range_ok(vaddr, PAGE_SIZE) || self.count >= MAX_USER_PAGES {
             return false;
         }
@@ -581,7 +596,12 @@ impl ProcPageTable {
             return false;
         }
         // 映射失败（中间级页表 OOM）时不记录。
-        if !map_page_in(self.ttbr0, vaddr, paddr, pte_flags) {
+        let mapped = if flush {
+            map_page_in(self.ttbr0, vaddr, paddr, pte_flags)
+        } else {
+            map_page_in_raw(self.ttbr0, vaddr, paddr, pte_flags)
+        };
+        if !mapped {
             return false;
         }
         self.user_pages[self.count] = UserPage { vaddr, paddr, flags: record_flags };
@@ -826,6 +846,33 @@ unsafe fn ensure_l3(l2_entry: &mut u64) -> Option<usize> {
 /// （物理内存耗尽）返回 `false` 且**不建立映射**，调用方应把 OOM 上抛
 /// （此前直接 panic，用户 mmap/COW/缺页可打挂内核）。
 pub fn map_page_in(root: usize, vaddr: usize, paddr: usize, flags: MapFlags) -> bool {
+    if !map_page_in_raw(root, vaddr, paddr, flags) {
+        return false;
+    }
+    // RISC-V 可能缓存无效 PTE（如 PROT_NONE 恢复），必须按 VA 刷。
+    unsafe {
+        asm!("fence rw, rw");
+        asm!("sfence.vma {}, zero", in(reg) vaddr as u64);
+    }
+    true
+}
+
+/// 全量刷新用户 TLB（`sfence.vma zero, zero`，覆盖所有 ASID）。
+///
+/// 供批量建映射的调用方在末尾调用一次：fork 要给上千页改 PTE，逐页
+/// `sfence.vma` 在 QEMU TCG 下是「每条都真刷软 TLB」的开销，实测单页成本
+/// 因此从 ~1us 涨到十几 us。批量期间不刷是安全的——这段代码不读用户内存。
+#[inline]
+pub fn flush_tlb_all() {
+    unsafe {
+        asm!("fence rw, rw");
+        asm!("sfence.vma zero, zero");
+    }
+}
+
+/// 建映射但**不刷 TLB**。调用方须自行在所有映射完成后刷一次
+/// （[`flush_tlb_all`] 或按 VA 刷），否则可能命中旧翻译。
+pub fn map_page_in_raw(root: usize, vaddr: usize, paddr: usize, flags: MapFlags) -> bool {
     let l1_idx = (vaddr >> 30) & 0x1FF;
     let l2_idx = (vaddr >> 21) & 0x1FF;
     let l3_idx = (vaddr >> 12) & 0x1FF;
@@ -856,10 +903,6 @@ pub fn map_page_in(root: usize, vaddr: usize, paddr: usize, flags: MapFlags) -> 
                 }
             }
         }
-        // 确保页表写入对页表遍历可见
-        asm!("fence rw, rw");
-        // RISC-V may cache invalid PTEs too (e.g. PROT_NONE restoration).
-        asm!("sfence.vma {}, zero", in(reg) vaddr as u64);
     }
     true
 }

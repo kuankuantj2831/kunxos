@@ -1399,6 +1399,52 @@ fn print(s: &str) {
     }
 }
 
+/// 单次 `write` 输出一整行的行缓冲。
+///
+/// 布局行（`tile` / `folder-app` / `dock`）会被宿主测试脚本按正则解析，
+/// 而多段 `print` 之间是一个真实的抢占窗口：实测出现过
+/// `[launcher] folder-app file` 被另一进程的 `[vfs] open 失败 …` 插空、
+/// 尾部 `s cx=270 cy=314` 丢失，脚本解析不到坐标后**静默跳过**该应用，
+/// 表现为「这个应用起不来」。行内不允许分段写。
+struct LineBuf {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl LineBuf {
+    fn new() -> Self {
+        Self { buf: [0; 96], len: 0 }
+    }
+
+    fn push(&mut self, s: &str) {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+    }
+
+    fn push_dec(&mut self, mut v: u32) {
+        if v == 0 {
+            return self.push("0");
+        }
+        let mut tmp = [0u8; 10];
+        let mut i = tmp.len();
+        while v > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        // tmp[i..] 是 ASCII 数字，可安全视作 UTF-8
+        let s = core::str::from_utf8(&tmp[i..]).unwrap_or("");
+        self.push(s);
+    }
+
+    fn flush(&self) {
+        unsafe {
+            write_fd(1, &self.buf[..self.len]);
+        }
+    }
+}
+
 fn print_dec(mut v: u32) {
     if v == 0 {
         print("0");
@@ -2330,15 +2376,17 @@ fn dump_layout() {
                 if let ItemKind::App(idx) = PLACED[i].kind {
                     let (x, y, w, _h) = item_rect(&PLACED[i], GRID_COLS);
                     let app = &APPS[idx];
-                    print("[launcher] tile ");
-                    print(app.key);
-                    print(" page=");
-                    print_dec(p as u32);
-                    print(" cx=");
-                    print_dec((x + w / 2) as u32);
-                    print(" cy=");
-                    print_dec((y + w / 2) as u32);
-                    print("\n");
+                    let mut l = LineBuf::new();
+                    l.push("[launcher] tile ");
+                    l.push(app.key);
+                    l.push(" page=");
+                    l.push_dec(p as u32);
+                    l.push(" cx=");
+                    l.push_dec((x + w / 2) as u32);
+                    l.push(" cy=");
+                    l.push_dec((y + w / 2) as u32);
+                    l.push("\n");
+                    l.flush();
                 } else if let ItemKind::Folder = PLACED[i].kind {
                     let (x, y, w, h) = item_rect(&PLACED[i], GRID_COLS);
                     print("[launcher] folder tools page=");
@@ -2357,24 +2405,28 @@ fn dump_layout() {
         let cell = FOLDER_ICON + 16;
         let ox = px + (pw - (3 * cell - 16)) / 2;
         for i in 0..FOLDER_COUNT {
-            print("[launcher] folder-app ");
-            print(APPS[FOLDER_APPS[i]].key);
-            print(" cx=");
-            print_dec((ox + (i % 3) as i32 * cell + FOLDER_ICON / 2) as u32);
-            print(" cy=");
-            print_dec((py + 88 + (i / 3) as i32 * cell + FOLDER_ICON / 2) as u32);
-            print("\n");
+            let mut l = LineBuf::new();
+            l.push("[launcher] folder-app ");
+            l.push(APPS[FOLDER_APPS[i]].key);
+            l.push(" cx=");
+            l.push_dec((ox + (i % 3) as i32 * cell + FOLDER_ICON / 2) as u32);
+            l.push(" cy=");
+            l.push_dec((py + 88 + (i / 3) as i32 * cell + FOLDER_ICON / 2) as u32);
+            l.push("\n");
+            l.flush();
         }
         for i in 0..DOCK_COUNT {
             let (dx, dy) = dock_rect(i);
             let app = &APPS[DOCK_APPS[i]];
-            print("[launcher] dock ");
-            print(app.key);
-            print(" cx=");
-            print_dec((dx + DOCK_ICON / 2) as u32);
-            print(" cy=");
-            print_dec((dy + DOCK_ICON / 2) as u32);
-            print("\n");
+            let mut l = LineBuf::new();
+            l.push("[launcher] dock ");
+            l.push(app.key);
+            l.push(" cx=");
+            l.push_dec((dx + DOCK_ICON / 2) as u32);
+            l.push(" cy=");
+            l.push_dec((dy + DOCK_ICON / 2) as u32);
+            l.push("\n");
+            l.flush();
         }
     }
 }
