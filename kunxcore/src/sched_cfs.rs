@@ -805,6 +805,33 @@ pub fn init() {
     }
 }
 
+/// 新任务的 vruntime 起点：**继承当前运行任务**再让出「一个时间片」的
+/// 领先量，而不是从全局 `min_vruntime()` 起步。
+///
+/// 全局 `min_vruntime()` 是**所有**非空任务的最小值，其中包含长期阻塞的
+/// 任务——它们休眠期间 vruntime 不增长，会把基准永久钉在一个很低的值上。
+/// 于是新任务的起点永远远低于正在跑的前台任务，两者的 vruntime 落差随
+/// 前台任务运行时长无限拉大：新任务一旦被选中就会**连续跑掉整段落差**，
+/// 前台任务在此期间一次都拿不到 CPU（实测 vfork 之后 launcher 被饿
+/// 40~200ms：启动动画停住，应用等启动门闸等到 `font_init` 变成 2s）。
+///
+/// 从前台任务的 vruntime 起步，落差被限制在 `TIME_SLICE` 以内：新任务先跑
+/// （启动快），跑满一个时间片后把 CPU 交还前台任务，与普通时间片轮转一致。
+fn initial_vruntime() -> u64 {
+    unsafe {
+        let cur = CURRENT[current_cpu()];
+        let base = if cur < MAX_TASKS
+            && TASKS[cur].state == TaskState::Running
+            && TASKS[cur].class != PriorityClass::Idle
+        {
+            TASKS[cur].vruntime
+        } else {
+            min_vruntime()
+        };
+        base.saturating_sub(TIME_SLICE)
+    }
+}
+
 /// 创建新线程（自动分配内核栈），返回 tid。
 ///
 /// `ttbr0` 为该线程激活的地址空间根表（用户线程传其进程页表根，
@@ -834,7 +861,7 @@ pub fn spawn(
         t.tid = tid as u32;
         t.name = name;
         t.state = TaskState::Ready;
-        t.vruntime = min_vruntime();
+        t.vruntime = initial_vruntime();
         t.weight = weight_of(nice);
         t.nice = nice;
         t.class = class;
@@ -872,7 +899,8 @@ pub fn insert(
         t.tid = tid as u32;
         t.name = name;
         t.state = TaskState::Ready;
-        t.vruntime = min_vruntime();
+        // 起点语义见 `initial_vruntime()` 的文档（继承前台任务，落差 ≤ 1 时间片）
+        t.vruntime = initial_vruntime();
         t.weight = weight_of(nice);
         t.nice = nice;
         t.class = class;

@@ -145,6 +145,15 @@ pub struct Process {
     /// 恒 false。init 异常退出后的「用户态软复位」（kill_all_user）用它区分
     /// 谁该被清理——内核线程（shell/perflog）是调试生命线，不能陪葬。
     pub kthread: bool,
+    /// 地址空间是**借用**的（vfork 子进程尚未 execve）：`pt.ttbr0` 指向父进程
+    /// 的根表，用户页与私有页表都归父进程所有。execve 替换地址空间时不得
+    /// 归还旧空间（`owns_old = false`），exec 前退出时 `reap` 也不得释放。
+    pub pt_borrowed: bool,
+    /// vfork 父进程 pid（本进程是 vfork 子进程且尚未 exec/exit；-1 = 无）。
+    /// execve 成功或退出时清 -1 并唤醒父进程。
+    pub vfork_parent: i32,
+    /// vfork 子进程 pid（父进程正阻塞等它 exec/exit；-1 = 无）。
+    pub vfork_child: i32,
 }
 
 impl Process {
@@ -166,6 +175,9 @@ impl Process {
             uid: 0,
             gid: 0,
             kthread: false,
+            pt_borrowed: false,
+            vfork_parent: -1,
+            vfork_child: -1,
         }
     }
 }
@@ -219,12 +231,22 @@ pub fn set_current_cwd(path: &str) {
 
 static mut PROCESSES: [Process; MAX_PROC] = [const { Process::empty() }; MAX_PROC];
 
+/// vfork 诊断：最近一次 exec 通知的子进程 pid 与时刻（见 `vfork_notify_exec`）。
+/// 只在 vfork 等待行的打印里读取，用于把「exec 耗时」与「唤醒后调度延迟」
+/// 分开。单 CPU 下这两个值总是配套写入的，不需要同步。
+static mut VFK_NOTIFY_PID: u32 = u32::MAX;
+static mut VFK_NOTIFY_US: u64 = 0;
+
+/// 诊断开关：`[fork-frame]` 子进程恢复现场打印（默认关闭，见下方注释）。
+const FORK_FRAME_DIAG: bool = false;
+
 // ==================== fork 汇编 ====================
 
 extern "C" {
-    /// fork 内核主体：父进程返回子 pid，子进程返回 0。
-    /// 入参 x0 = 系统调用陷阱帧指针（父进程的），用于定位子进程陷阱帧副本。
-    fn do_fork(trap_frame: usize) -> i32;
+    /// fork/vfork 内核主体：父进程返回子 pid，子进程返回 0。
+    /// 入参 a0 = 系统调用陷阱帧指针（父进程的），用于定位子进程陷阱帧副本；
+    /// a1 = 模式（0 = fork 复制地址空间，1 = vfork 借用父地址空间并阻塞父）。
+    fn do_fork(trap_frame: usize, mode: usize) -> i32;
     /// 子进程首次调度入口：sp 指向子进程拷贝的陷阱帧，恢复现场并 eret 回用户态。
     fn syscall_return_restore();
     /// fork 子进程首次调度入口（先释放调度锁再进 syscall_return_restore）。
@@ -238,10 +260,11 @@ global_asm!(
     .global do_fork
     .type do_fork, %function
 do_fork:
-    // 暂存入参（陷阱帧指针）到 t2（调用者保存寄存器）
+    // 暂存入参（陷阱帧指针 / 模式）到调用者保存寄存器
     mv t2, a0
-    // 在栈上保存 callee-saved 寄存器（ra + s0-s11），作为 fork 现场锚点
-    addi sp, sp, -112
+    mv t3, a1
+    // 在栈上保存 callee-saved 寄存器（ra + s0-s11）+ 模式，作为 fork 现场锚点
+    addi sp, sp, -128
     sd ra, 0x00(sp)
     sd s0, 0x08(sp)
     sd s1, 0x10(sp)
@@ -255,9 +278,12 @@ do_fork:
     sd s9, 0x50(sp)
     sd s10, 0x58(sp)
     sd s11, 0x60(sp)
-    // a0 = 保存现场指针，a1 = 陷阱帧指针，调用 Rust 创建子进程
+    // 模式（fork=0 / vfork=1）落栈：`call` 会破坏调用者保存寄存器 t3
+    sd t3, 0x68(sp)
+    // a0 = 保存现场指针，a1 = 陷阱帧指针，a2 = 模式，调用 Rust 创建子进程
     mv a1, t2
     mv a0, sp
+    ld a2, 0x68(sp)
     call fork_parent
     // 父进程路径：恢复现场并返回 pid
     mv t2, a0
@@ -274,7 +300,7 @@ do_fork:
     ld s9, 0x50(sp)
     ld s10, 0x58(sp)
     ld s11, 0x60(sp)
-    addi sp, sp, 112
+    addi sp, sp, 128
     mv a0, t2
     ret
 "#
@@ -587,6 +613,11 @@ fn create_child_process(
         (*dst).cwd_len = cwd_len;
         (*dst).fds = fds;
         (*dst).cloexec = cloexec;
+        // vfork 字段不能用「零值即默认」：0 是合法 pid（init），会让
+        // reap/exec 误唤醒 init 并漏唤醒真正的父进程。
+        (*dst).pt_borrowed = false;
+        (*dst).vfork_parent = -1;
+        (*dst).vfork_child = -1;
         // 安全模型：子进程继承父进程身份（uid/gid 随 fork 传递，随 exec 保持）
         (*dst).uid = PROCESSES[parent_pid as usize].uid;
         (*dst).gid = PROCESSES[parent_pid as usize].gid;
@@ -611,10 +642,12 @@ fn create_child_process(
 /// 栈活动区下界；`trap_frame` 为父进程系统调用陷阱帧地址，用于定位子进程
 /// 栈副本中的陷阱帧并置其 `x[0] = 0`（子进程 fork 返回 0 的正确语义）。
 #[no_mangle]
-extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize) -> i32 {
+extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i32 {
     // 屏蔽 IRQ，保护栈拷贝与任务表写入的临界区
     unsafe { asm!("csrci sstatus, 2") };
     let t0 = timer::now_us();
+    // mode: 0 = fork（复制地址空间），1 = vfork（借用 + 父阻塞）
+    let is_vfork = mode == 1;
 
     let (stack_base, stack_top) = sched_cfs::current_stack();
     let stack_size = stack_top - stack_base;
@@ -683,17 +716,22 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize) -> i32 {
             return -1;
         }
         // [诊断] 记录每次 fork 子进程的恢复现场，用于核对 PC=0 残余故障是否
-        // 源自 fork 陷阱帧拷贝损坏（elr=0 / x30=0 应立即暴露）
-        crate::kinfo! {
-            crate::uart_send_str("[fork-frame] elr=");
-            crate::print_hex(c_elr);
-            crate::uart_send_str(" sp=");
-            crate::print_hex(c_sp);
-            crate::uart_send_str(" ra=");
-            crate::print_hex(c_x30);
-            crate::uart_send_str(" sstatus=");
-            crate::print_hex(c_spsr);
-            crate::uart_send_str("\n");
+        // 源自 fork 陷阱帧拷贝损坏（elr=0 / x30=0 应立即暴露）。
+        // fork 成功路径早已稳定，默认关闭：这一行 70 字符走串口在 TCG 下要
+        // 十几毫秒反压，而它就落在 fork_parent 入口到等待段之间，会把
+        // `[perf] vfork … fork_parent总耗时` 污染成「创建慢」的假象。
+        if FORK_FRAME_DIAG {
+            crate::kinfo! {
+                crate::uart_send_str("[fork-frame] elr=");
+                crate::print_hex(c_elr);
+                crate::uart_send_str(" sp=");
+                crate::print_hex(c_sp);
+                crate::uart_send_str(" ra=");
+                crate::print_hex(c_x30);
+                crate::uart_send_str(" sstatus=");
+                crate::print_hex(c_spsr);
+                crate::uart_send_str("\n");
+            }
         }
     } else {
         // 陷阱帧不在父栈活动区：归还已分配的子栈（与护栏失败路径一致，
@@ -725,28 +763,48 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize) -> i32 {
     }
     // 根页表 OOM：物理内存可被用户 brk/文件 mmap 耗尽后 fork 触发，必须
     // 干净失败（归还子栈）而非 panic。
-    let mut child_pt = match vm::ProcPageTable::try_new_boxed() {
-        Some(pt) => pt,
-        None => {
-            let pages = stack_size.div_ceil(crate::allocator::PAGE_SIZE);
-            unsafe {
-                for p in 0..pages {
-                    allocator::free_page(child_stack_base + p * crate::allocator::PAGE_SIZE);
+    let mut child_pt = if is_vfork {
+        // vfork：子进程借用父地址空间（不建根表、不复制页记录）。
+        let parent_ttbr0 = unsafe { PROCESSES[parent_pid as usize].pt.ttbr0 };
+        vm::ProcPageTable::borrow_boxed(parent_ttbr0)
+    } else {
+        match vm::ProcPageTable::try_new_boxed() {
+            Some(pt) => pt,
+            None => {
+                let pages = stack_size.div_ceil(crate::allocator::PAGE_SIZE);
+                unsafe {
+                    for p in 0..pages {
+                        allocator::free_page(child_stack_base + p * crate::allocator::PAGE_SIZE);
+                    }
                 }
+                proc_claim_release(pid);
+                unsafe { asm!("csrsi sstatus, 2") };
+                return -1;
             }
-            proc_claim_release(pid);
-            unsafe { asm!("csrsi sstatus, 2") };
-            return -1;
         }
     };
-    let (total_pages, copied_pages, lazy_pages) = copy_address_space(parent_pid, &mut child_pt);
+    let (total_pages, copied_pages, lazy_pages) = if is_vfork {
+        (0usize, 0usize, 0usize)
+    } else {
+        copy_address_space(parent_pid, &mut child_pt)
+    };
     let (child_pid, child_ttbr0) = create_child_process(parent_pid, pid, &mut child_pt);
+    // ipc/vfs 的引用计数助手（pipe_add_ref 等）按「调用方未持关中断」的旧假设
+    // 无条件 `csrsi`，会把 fork_parent 入口的屏蔽态打开。这里重新屏蔽：vfork
+    // 的父进程必须在**子进程进入就绪队列之前**保持执行，否则定时器会把父进程
+    // 切走，而刚插入的子进程带 3s 启动 deadline，会把父进程饿到它第一次 I/O
+    // 阻塞为止（实测 store 启动时父进程被饿 60~90ms，vfork 的等待退化成调度
+    // 抖动）。屏蔽态里插队列 + 立刻 block_current 是 wait4 一直在用的路径。
+    unsafe { asm!("csrci sstatus, 2") };
     if child_pid == u32::MAX {
         // 子进程创建失败：回收已复制的子地址空间（用户数据页 + 私有页表
         // 结构）与子栈——此前漏释放，一次失败就泄漏整个地址空间。
-        unsafe {
-            child_pt.free_user_pages();
-            vm::free_process_tables(child_pt.ttbr0);
+        // ★ vfork 的页表是借来的（父进程所有），一处也不能还。
+        if !is_vfork {
+            unsafe {
+                child_pt.free_user_pages();
+                vm::free_process_tables(child_pt.ttbr0);
+            }
         }
         let pages = stack_size.div_ceil(crate::allocator::PAGE_SIZE);
         unsafe {
@@ -763,20 +821,34 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize) -> i32 {
     // 信号帧边界校验/brk 初始化才能使用正确的随机化值。
     crate::elf::fork_runtime_info(parent_pid, child_pid);
 
-    // 启动计时（诊断）：fork 总耗时（含地址空间复制与任务插入）
+    if is_vfork {
+        // 标记借用态：execve 换页表时 owns_old=false，exec 前退出时 reap
+        // 也跳过释放（这批页/根表属于父进程）。vfork_parent 供 exec/exit
+        // 唤醒阻塞中的父进程。
+        unsafe {
+            PROCESSES[child_pid as usize].pt_borrowed = true;
+            PROCESSES[child_pid as usize].vfork_parent = parent_pid as i32;
+        }
+    }
+
+    // 启动计时（诊断）：fork 总耗时（含地址空间复制与任务插入）。
+    // vfork 不在这里打印：创建期只有微秒级，若在此写串口，UART 反压会把
+    // 之后的父进程等待时间污染成几十毫秒（实测 3ms→70ms），读数没有意义。
     let t1 = timer::now_us();
-    crate::kinfo! {
-        crate::uart_send_str("[perf] fork pid=");
-        crate::print_dec(child_pid as u64);
-        crate::uart_send_str(" 页数(total=");
-        crate::print_dec(total_pages as u64);
-        crate::uart_send_str(",预留=");
-        crate::print_dec(lazy_pages as u64);
-        crate::uart_send_str(",拷贝=");
-        crate::print_dec(copied_pages as u64);
-        crate::uart_send_str(") 耗时=");
-        crate::print_dec((t1 - t0) as u64);
-        crate::uart_send_str("us\n");
+    if !is_vfork {
+        crate::kinfo! {
+            crate::uart_send_str("[perf] fork pid=");
+            crate::print_dec(child_pid as u64);
+            crate::uart_send_str(" 页数(total=");
+            crate::print_dec(total_pages as u64);
+            crate::uart_send_str(",预留=");
+            crate::print_dec(lazy_pages as u64);
+            crate::uart_send_str(",拷贝=");
+            crate::print_dec(copied_pages as u64);
+            crate::uart_send_str(") 耗时=");
+            crate::print_dec((t1 - t0) as u64);
+            crate::uart_send_str("us\n");
+        }
     }
 
     // 子进程上下文：首次调度直接进入 trap_return，sp 指向子进程**拷贝的
@@ -818,8 +890,10 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize) -> i32 {
                     _ => {}
                 }
             }
-            PROCESSES[child_pid as usize].pt.free_user_pages();
-            vm::free_process_tables(PROCESSES[child_pid as usize].pt.ttbr0);
+            if !is_vfork {
+                PROCESSES[child_pid as usize].pt.free_user_pages();
+                vm::free_process_tables(PROCESSES[child_pid as usize].pt.ttbr0);
+            }
                     {
             // 先归还 pt 的堆记录表（清零只写 null 不 drop，会泄漏 1.5MB）
             PROCESSES[child_pid as usize].pt.user_pages.release();
@@ -841,6 +915,72 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize) -> i32 {
 
     proc_claim_release(child_pid);
     unsafe { asm!("csrsi sstatus, 2") };
+
+    if is_vfork {
+        // ---- vfork：父进程在这里阻塞，直到子进程 execve 或退出 ----
+        //
+        // 子进程此刻共享父进程的地址空间（同一根表、同一批可写页）。父进程
+        // 只要继续执行就会与子进程争用同一份栈/堆/全局状态，所以必须停住
+        // ——这是 vfork 的定义，不是可选优化。子进程 execve 成功后由
+        // `process::vfork_notify_exec` 唤醒；exec 前退出的走 `exit` 的
+        // wake_pid(parent)。
+        let t_wait = timer::now_us();
+        unsafe { PROCESSES[parent_pid as usize].vfork_child = child_pid as i32 };
+        // 屏蔽态直接阻塞：block_current 自己处理 DAIF（保存→切走→恢复）。
+        let mut last_note = 0u64;
+        let mut blocks = 0u64;
+        loop {
+            let done = unsafe {
+                let c = &PROCESSES[child_pid as usize];
+                // exec 完成（借用态已清）或已退出/已回收
+                !c.pt_borrowed
+                    || c.state == ProcessState::Zombie
+                    || c.state == ProcessState::Free
+            };
+            if done {
+                break;
+            }
+            let waited = timer::now_us().saturating_sub(t_wait);
+            if waited >= last_note + 2_000_000 {
+                last_note = waited;
+                // [vfork] STUCK：子进程 2s 还没 exec/退出。共享地址空间
+                // 期间父进程不能继续（继续就是数据竞争），所以这里只报警
+                // 不强杀 —— 强杀可能打断正在进行的 execve。
+                crate::kinfo! {
+                    crate::uart_send_str("[vfork] STUCK parent=");
+                    crate::print_dec(parent_pid as u64);
+                    crate::uart_send_str(" child=");
+                    crate::print_dec(child_pid as u64);
+                    crate::uart_send_str(" 已等=");
+                    crate::print_dec(waited / 1000);
+                    crate::uart_send_str("ms（子进程未 exec/退出）\n");
+                }
+            }
+            blocks += 1;
+            sched_cfs::block_current();
+        }
+        unsafe { PROCESSES[parent_pid as usize].vfork_child = -1 };
+        crate::kinfo! {
+            crate::uart_send_str("[perf] vfork pid=");
+            crate::print_dec(child_pid as u64);
+            crate::uart_send_str(" 阻塞=");
+            crate::print_dec(blocks);
+            crate::uart_send_str("次 等待=");
+            crate::print_dec(timer::now_us().saturating_sub(t_wait) as u64);
+            // 通知@：子进程 exec 通知落在 t_wait 之后多久。等待时间远大于
+            // 通知@时，差额就是「父进程被唤醒后没拿到 CPU」的调度延迟。
+            crate::uart_send_str("us 通知@=");
+            if unsafe { VFK_NOTIFY_PID } == child_pid {
+                crate::print_dec(unsafe { VFK_NOTIFY_US }.saturating_sub(t_wait));
+            } else {
+                crate::uart_send_str("-");
+            }
+            crate::uart_send_str("us fork_parent总耗时=");
+            crate::print_dec(timer::now_us().saturating_sub(t0) as u64);
+            crate::uart_send_str("us\n");
+        }
+    }
+
     child_pid as i32
 }
 
@@ -891,6 +1031,9 @@ pub fn init(init_entry: fn(usize) -> !) {
         (*dst).cwd_len = 1;
         (*dst).fds = [EMPTY_FD; FD_MAX];
         (*dst).cloexec = 0;
+        (*dst).pt_borrowed = false;
+        (*dst).vfork_parent = -1;
+        (*dst).vfork_child = -1;
         crate::kinfo! { crate::uart_send_str("[pinit] fields\n"); }
         // 移动语义转入 PCB（pt 内含堆记录表 Box）：deref-move 消费 Box，
         // 防止 u64 字拷贝复制 Box 指针 + 随后 pt drop 造成的双释放。
@@ -1271,12 +1414,58 @@ pub fn release_address_space(
     }
 }
 
+/// vfork 子进程 execve 成功：地址空间已换成自己的新映像，借用态结束。
+///
+/// 必须在 `replace_address_space` **之后**调用（旧空间已切走、新根表已生效），
+/// 否则父进程被唤醒时可能看到「子进程还在用我的页表」的中间态。
+/// 调用后唤醒阻塞中的父进程；重复调用是幂等的。
+pub fn vfork_notify_exec(pid: u32) {
+    if (pid as usize) >= MAX_PROC {
+        return;
+    }
+    unsafe {
+        if !PROCESSES[pid as usize].pt_borrowed {
+            return;
+        }
+        PROCESSES[pid as usize].pt_borrowed = false;
+        let parent = PROCESSES[pid as usize].vfork_parent;
+        PROCESSES[pid as usize].vfork_parent = -1;
+        if parent >= 0 && (parent as usize) < MAX_PROC {
+            PROCESSES[parent as usize].vfork_child = -1;
+            // 诊断：记录 exec 通知的时刻。父进程的等待行会打印
+            // `通知@=<notify - t_wait>us`，用于把「子进程 exec 花了多久」
+            // 与「父进程被唤醒后多久才拿到 CPU」区分开（两者混在一起时
+            // 无法判断是 exec 慢还是调度饿）。
+            VFK_NOTIFY_PID = pid;
+            VFK_NOTIFY_US = timer::now_us();
+            sched_cfs::wake_pid(parent as u32);
+        }
+    }
+}
+
+/// 该进程的地址空间是否是借来的（vfork 子进程尚未 exec）。
+pub fn pt_is_borrowed(pid: u32) -> bool {
+    (pid as usize) < MAX_PROC && unsafe { PROCESSES[pid as usize].pt_borrowed }
+}
+
 /// 复制当前进程：父进程返回子 pid，子进程返回 0。
 ///
 /// `frame` 为当前系统调用陷阱帧指针（用于定位子进程陷阱帧副本，置其 x[0]=0）。
 pub fn fork(frame: usize) -> i32 {
-    let pid = unsafe { do_fork(frame) };
+    let pid = unsafe { do_fork(frame, 0) };
     // black_box 阻止尾调用优化，保证 do_fork 的返回地址存在（子进程在此返回 0）
+    core::hint::black_box(pid)
+}
+
+/// vfork：子进程借用父进程地址空间，父进程阻塞到子进程 execve/退出。
+///
+/// 语义（与 Linux 一致）：
+///   - 不复制地址空间（省掉整份 COW 建表），子进程直接跑在父的页表上；
+///   - 父进程在系统调用内阻塞，直到子进程 execve（换新映像）或退出；
+///   - 子进程在 exec 前**不得**分配堆内存、不得触碰任何应用锁 —— 此刻父子
+///     共享同一批可写页（含堆与全局状态），没有并发保护。
+pub fn vfork(frame: usize) -> i32 {
+    let pid = unsafe { do_fork(frame, 1) };
     core::hint::black_box(pid)
 }
 
@@ -1346,8 +1535,11 @@ pub fn reap_forced(pid: u32) {
         // 关中断，不能碰 fs_lock）杀掉的进程在此补清。必须在槽位清零
         // 复用前完成——否则 pid 复用后新进程可读到死者的 KOS fd。
         crate::kos_vfs::close_pid_fds(pid);
-        PROCESSES[pid as usize].pt.free_user_pages();
-        vm::free_process_tables(ttbr0);
+        // 借用态（vfork 未 exec）的页表归父进程，一处也不能还。
+        if !PROCESSES[pid as usize].pt_borrowed {
+            PROCESSES[pid as usize].pt.free_user_pages();
+            vm::free_process_tables(ttbr0);
+        }
         // 复位该 pid 槽位的用户堆断点/mmap 游标：槽位会被复用（如 OOBE 退出后
         // launcher 复用同一 pid），遗留的未对齐断点会让新进程堆分配写越界。
         crate::bionic_shim::reset_brk_state(pid as usize);
@@ -1401,6 +1593,11 @@ fn reap(pid: u32) -> Option<i32> {
         crate::sched_cfs::write_daif(saved);
         let code = PROCESSES[pid as usize].exit_code;
         let ttbr0 = PROCESSES[pid as usize].pt.ttbr0;
+        // vfork 子进程若在 exec 前退出，它的 ttbr0 是**父进程的根表**，
+        // 用户页也是父进程的。这里归还 = 父进程下次被调度命中已复用内存
+        // （data abort / 随机翻译错误）。借用态只有 execve 成功才清，
+        // 因此正常路径下「借用且 Zombie」是常态，此处按它跳过整段释放。
+        let borrowed = PROCESSES[pid as usize].pt_borrowed;
         crate::kinfo! {
             crate::uart_send_str("[reap] pid=");
             crate::print_dec(pid as u64);
@@ -1434,8 +1631,12 @@ FdKind::File => crate::vfs::close_ref(e.index),
                 _ => {}
             }
         }
-        PROCESSES[pid as usize].pt.free_user_pages();
-        vm::free_process_tables(ttbr0);
+        if !borrowed {
+            // 借用态（vfork 子进程 exec 前退出）的 ttbr0 是父进程根表：
+            // 释放它 = 父进程地址空间被回收，必须整段跳过。
+            PROCESSES[pid as usize].pt.free_user_pages();
+            vm::free_process_tables(ttbr0);
+        }
         // 回收该进程全部已退出线程的内核栈与 TCB 槽位（防 alloc_tid 耗尽）
         crate::sched_cfs::reap_pid(pid);
         // 复位该 pid 槽位的用户堆断点/mmap 游标：槽位会被复用（如 OOBE 退出后
@@ -1515,6 +1716,22 @@ pub fn exit(code: i32) -> ! {
                 PROCESSES[pid as usize].waiters[i] = None;
                 sched_cfs::wake_irq(wt);
             }
+        }
+    }
+    // vfork 父进程正阻塞等本次 exec/退出：这里必须先唤醒它（子进程没有
+    // exec 就退出时，父进程不能永远留在 block_current 里）。
+    // ★ `pt_borrowed` 必须**保持为 true**：它此刻是「本进程的页表归父进程
+    // 所有」的唯一凭据，reap/reap_forced 靠它跳过 `free_user_pages()` 与
+    // `free_process_tables(ttbr0)`。在这里清掉它，父进程的根表会被随后
+    // 的 reap 当成死者的遗产还给分配器——父进程下次被调度就在已复用的
+    // 物理页上跑，表现为随机 data abort。借用态只需在「execve 成功」时
+    // 清除（那时子进程已经换成自己的新页表）。
+    unsafe {
+        let vp = PROCESSES[pid as usize].vfork_parent;
+        if vp >= 0 && (vp as usize) < MAX_PROC {
+            PROCESSES[pid as usize].vfork_parent = -1;
+            PROCESSES[vp as usize].vfork_child = -1;
+            sched_cfs::wake_pid(vp as u32);
         }
     }
     // 唤醒父进程（若其正阻塞于 wait_any）；仅当父进程注册了 SIGCHLD handler

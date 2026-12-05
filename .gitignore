@@ -52,3 +52,5 @@ rootfs/data/
 
 # 运行时日志（QEMU 测试输出）
 run-logs/
+# WorkBuddy 会话/记忆目录（本地工具状态，不入库）
+/.workbuddy/

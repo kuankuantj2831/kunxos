@@ -100,6 +100,48 @@ LLVM 把尾递归优化成 `j .`（一条跳回自身的指令），于是 **sto
 函数体只有一句调用自己（且不带 `self`，排除 trait 方法调自由函数的正常写法）
 即构建失败，防止这类静默死循环再出现。
 
+## 显存所有权：谁在「前台」谁才能 flip
+
+**症状**：点开快启动的应用时，偶发先看到应用首帧、约 0.7s 后整屏被紫色
+占位页盖住（store 只需 28ms 就有首帧，所以这个窗口更容易被撞上）。
+
+**根因不在合成器，而在 launcher 的 `flip()` 少了一层所有权守卫**。时间戳
+证据（连拍 + 串口打点）：
+
+```
+[place] t=14394 fill_done
+[flip]  t=14395 back=8207512        # 0x7D3C98 = 占位页底色
+[place] t=14493 flipped
+[sflip] t=15000 back=16119802       # 0xF5F7FA = store 首帧，已写画布
+[store] 就绪 t=15101
+[flip]  t=15934 back=8207512        # ★ 门闸放行返回后又一次整屏 flip
+```
+
+`render_frame()` 在纯前台态已经早退，但启动完成的那一帧里
+`boot_fade_active()` 仍会置 `NEEDS_REDRAW`，主循环因此走「`render_frame()`
+（空转）+ `flip()`」，而 `flip()` 把**停在占位页**的 BACK_BUF 整屏拷进 canvas。
+
+修法（`apps/launcher/src/main.rs`）：
+
+```rust
+/// 应用进前台后 /dev/fb0 归应用独占：launcher 只允许在「非前台」或
+/// 「恢复转场中」（应用仍 SIGSTOP，由 launcher 画放大动画帧）时写显存。
+fn launcher_owns_fb() -> bool {
+    !app_life::app_active() || app_life::in_resuming()
+}
+```
+
+`flip()` / `draw_cursor_overlay()` / `move_cursor_fb()` 三处都加这层守卫。
+
+**合成器侧的加固**（`kunxcore/src/compositor.rs`）：`fb_present` 原来在
+`BUSY_TID`（像素搬运阶段，开中断）期间收到其他 tid 的呈现请求就直接
+`return false` —— 被拒的那一帧脏矩形**丢了**，屏幕上留下一个永不重绘的
+空洞。现在被拒时把脏矩形并回 `app_dirty` 并置 `DEFERRED_PRESENT`，由当前
+owner 在搬运结束后补做一次呈现（`[present] 补呈现完成`）。
+
+验证：`build/diag_cursor.py` 连跑 3 次，六个连拍点 (100,400) 恒为
+`0xf5f7fa`；18 应用全量回归 + 截图 PASS。
+
 ## 仍然存在的欠债（下一步）
 
 按收益排序。前两项需要 QEMU 实跑验证后再动：

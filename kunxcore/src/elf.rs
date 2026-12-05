@@ -991,7 +991,16 @@ pub fn execve(path: &str, argv: &[&str], envp: &[&str], f: &mut TrapFrame) -> i3
     // 下次被调度即命中已复用内存（与 exit 路径的 kill_pid 同族）。execve
     // 调用者自身必须继续运行，故用排除当前任务的变体。
     sched_cfs::kill_siblings_of(pid);
-    process::replace_address_space(pid, img.pt);
+    // vfork 子进程的旧地址空间是**父进程的**（借用态）：这里只能切换，
+    // 绝不能归还——父进程还阻塞在 clone 里等着用这张页表继续跑。
+    if process::pt_is_borrowed(pid) {
+        process::release_address_space(pid, img.pt, false);
+    } else {
+        process::replace_address_space(pid, img.pt);
+    }
+    // 新映像已生效：结束借用态并唤醒阻塞中的父进程（它此刻已可以安全
+    // 恢复执行——子进程用的是自己新的页表，不再共享任何可写页）。
+    process::vfork_notify_exec(pid);
     process::rename(pid, basename(path));
     // ★ execve 复位堆断点/mmap 游标：BRK_CUR 仅在 reap 时清零，同 pid 先
     // brk 再 execve（如 "malloc 后 re-exec"）会以旧断点为堆基线 —— 旧断点

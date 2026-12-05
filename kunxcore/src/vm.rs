@@ -497,6 +497,30 @@ impl ProcPageTable {
         }
     }
 
+    /// 构造「借用」页表：`ttbr0` 指向**别人所有**的根表，用户映射记录为空。
+    ///
+    /// vfork 的语义是子进程在 execve 之前**共享父进程地址空间**（Linux
+    /// `CLONE_VM|CLONE_VFORK`）：它没有自己的用户页，也不拥有根表。这里只
+    /// 造一个指向父根表的空记录视图，配合 `Process::pt_borrowed` 保证：
+    ///   - `execve` 换新页表时 `owns_old = false`，不归还父进程的页与根表；
+    ///   - 子进程在 exec 前退出时，`reap` 同样跳过释放（否则会把父进程的
+    ///     根表还给分配器，父进程下次被调度即命中已复用内存）。
+    ///
+    /// 只分配一个小 `Box`（本体 24B），不分配根表/记录表。
+    pub fn borrow_boxed(ttbr0: PhysAddr) -> alloc::boxed::Box<ProcPageTable> {
+        use core::ptr;
+        let mut b = alloc::boxed::Box::new_uninit();
+        unsafe {
+            let p: *mut ProcPageTable = b.as_mut_ptr();
+            ptr::write(&mut (*p).ttbr0, ttbr0);
+            ptr::write(&mut (*p).user_pages, Pages::NONE);
+            ptr::write(&mut (*p).count, 0usize);
+            ptr::write(&mut (*p).cache_idx, usize::MAX);
+            // 安全性：所有字段均已初始化。
+            b.assume_init()
+        }
+    }
+
     /// 新建页表：分配清零根表并继承内核恒等映射。
     /// 根表（单页）分配失败直接 panic——进程创建路径，非用户可直接触发的
     /// OOM 增长点（中间级页表/任务栈的 OOM 已改为错误上抛）。

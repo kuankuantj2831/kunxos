@@ -79,8 +79,9 @@ fn print_dec(mut v: u64) {
 
 // ==================== 进程原语 ====================
 
+/// vfork：子进程只填静态缓冲 + execve，不碰堆（符合 vfork 约束）。
 unsafe fn fork() -> isize {
-    kunxrt::process::fork() as isize
+    kunxrt::process::vfork() as isize
 }
 
 unsafe fn execve(path: &[u8], argv: *const usize) -> isize {

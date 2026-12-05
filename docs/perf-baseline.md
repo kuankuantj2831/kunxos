@@ -260,8 +260,106 @@ TLB 项直接写入共享页，COW 失效且极难复现。当前 `copy_address_
 
 ### 7.5 还没做
 
-- vfork：把 fork 的 5.7ms 再降到约 1ms，并消除父进程 2685 页的 COW 降级
-  （父进程下次整屏渲染会逐页 `cow_break`，而 `cow_break` 还要线性扫描整个
-  记录表）。
+- vfork（已在 8 节实现）：把 fork 的 5.7ms 再降到约 1ms，并消除父进程 2685 页
+  的 COW 降级（父进程下次整屏渲染会逐页 `cow_break`，而 `cow_break` 还要线性
+  扫描整个记录表）。
 - 记录表按需增长：每个子进程都 `alloc_zeroed` 一张 1.5MB、容量
   `MAX_USER_PAGES=65536` 的记录表，而实际只用 2–4 千条。
+
+## 8. vfork：不复制地址空间的 fork（2026-12-05）
+
+### 8.1 做了什么
+
+`apps/*` 里「fork 之后子进程只做 execve」的路径全部改用 vfork
+（`kunxrt::process::vfork()`，`clone(CLONE_VM|CLONE_VFORK|SIGCHLD) = 0x4111`）：
+
+| 调用点 | 说明 |
+| --- | --- |
+| `apps/launcher/src/app_launch.rs` | 启动应用（最热路径） |
+| `apps/store/src/main.rs` | 安装/打开 pkg（两处） |
+| `apps/files/src/main.rs` | 打开文件的外部程序（`fork_child(f: fn())` 仍是普通 fork——闭包可能分配） |
+| `apps/audiomix/src/main.rs` | `spawn_tone` |
+
+内核侧（`kunxcore/src/process.rs`）：
+
+1. `sys_clone` 识别 `CLONE_VFORK`（`linux_compat.rs`），不再落到「完整 fork」分支；
+2. 子进程**借用**父进程页表（`ProcPageTable::borrow_boxed`：只写 `ttbr0`，
+   记录表为 `Pages::NONE`），完全跳过 `copy_address_space`；
+3. `Process` 新增 `pt_borrowed` / `vfork_parent` / `vfork_child`——「借用态」是
+   归还所有权的唯一凭据（0 是合法 pid，不能用零值当默认）；
+4. `execve` 换页表时 `release_address_space(pid, img.pt, /*owns_old=*/false)`，
+   随后 `vfork_notify_exec` 清借用态并唤醒父进程；
+5. 借用态进程退出时 `reap` / `reap_forced` **跳过**全部释放；`exit()` 只唤醒
+   父进程，**不清** `pt_borrowed`（清了就等于把父进程的根表交给分配器）。
+
+### 8.2 实测（540×960，launcher → 应用，18 应用全量回归）
+
+`[perf] vfork pid=N 阻塞=K次 等待=Uus 通知@=Vus fork_parent总耗时=Wus`
+
+- `通知@` = 子进程 exec 通知落在父进程开始等待之后多久（≈ 子进程 exec 耗时）；
+- `等待 - 通知@` = 父进程被唤醒后没有拿到 CPU 的调度延迟（见 8.3）。
+
+| 应用 | 等待 | 通知@（exec） | 唤醒后调度延迟 | fork_parent 总耗时 |
+| --- | --- | --- | --- | --- |
+| Phone | 32.9ms | 28.7ms | **4.2ms** | 34.2ms |
+| Settings | 35.7ms | 33.1ms | **2.7ms** | 37.7ms |
+| Files | 32.6ms | 28.9ms | **3.8ms** | 33.7ms |
+| Camera | 56.6ms | 52.1ms | **4.4ms** | 57.7ms |
+| 19 次启动（18 应用） | 28.5–56.6ms | 25.0–52.1ms | **2.5–4.9ms** | 33.7–57.7ms |
+
+创建期本身（此前带分段打点实测）vfork **2.3–3.0ms**，同场景 fork
+**6.2ms（4206 页）/ 19–20ms（store）**——省掉的就是 `copy_address_space` 那一段
+建表，以及父进程那几千页被 COW 降级的副作用（下次整屏渲染要逐页 `cow_break`）。
+
+注意 `fork_parent 总耗时` 不再等于「创建成本」：vfork 的父进程要在系统调用里
+阻塞到子进程 exec，所以这 33–58ms 里主体是**子进程 exec 的时间**（ELF 加载 +
+`[diag]` 串口打印），不是父进程在烧 CPU。个别应用 总耗时 − 等待 ≈ 19ms，是
+`fork_parent` 尾部 `csrsi` 放开中断后父进程被定时器切走、直到子进程 exec 完
+才回来进等待段（无害，但会计入总耗时）。
+
+### 8.3 顺带修掉的两个问题
+
+**（1）父进程唤醒后被饿 40–200ms（`sched_cfs`）**
+
+vfork 之后 launcher 第一次出现「阻塞再唤醒」的形态，立刻暴露了调度器的一个
+长期偏斜：新任务的 vruntime 起点取自全局 `min_vruntime()`，而这个「全局最小」
+包含长期阻塞的任务（休眠期间 vruntime 不涨），于是新任务的起点永远远低于正在
+跑的前台任务 —— 两者落差随前台任务运行时长无限拉大，新任务一旦被选中就会
+**连续跑掉整段落差**，前台任务一次都拿不到 CPU。
+
+实测：launcher 被饿 44ms（settings）/ 197ms（files），启动动画停住，应用等启动
+门闸等到 `[perf] font_init 1957ms`。修法是新增 `initial_vruntime()`：新任务从
+**当前运行任务**的 vruntime 起步、再让出 `TIME_SLICE` 的领先量。
+
+| 项 | 改前 | 改后 |
+| --- | --- | --- |
+| settings 唤醒后调度延迟 | 44.6ms | **3.9ms** |
+| files 唤醒后调度延迟 | 197.4ms | **4.4ms** |
+| files `[perf] font_init` | 1957ms | **1477ms** |
+| 全量回归（18 应用）耗时 | >900s（超时中断） | **162–205s 全 PASS** |
+
+**（2）vfork 父进程在创建期被定时器切走**
+
+`create_child_process` 内部的 ipc/vfs 引用计数助手（`pipe_add_ref` 等）按
+「调用方未持关中断」的旧假设无条件 `csrsi sstatus, 2`，把 `fork_parent` 入口的
+屏蔽态打开了。父进程于是被切走，而刚插入队列的子进程带 3s 启动 deadline，会把
+父进程饿到它第一次 I/O 阻塞为止（实测 60–90ms）。修法：`create_child_process`
+返回后重新 `csrci sstatus, 2`，屏蔽态里插队列 + 立刻 `block_current()`。
+
+### 8.4 回归
+
+- `tests/scripts/apps_regression.py`：18/18 PASS（162s）；
+- `tests/scripts/smoke_test.py`：probe 的全部 syscall 用例（含 fork/COW 自检）PASS；
+- 新增 `tests/vfork_guest.rs`（`tools/test_audit_guest.py --source tests/vfork_guest.rs`）：
+  覆盖「exec 前直接退出」「execve 失败 exit(127)」「execve 成功」三条分支，
+  每条之后都校验父进程的 16KB 已知图案 + 2MB 大块分配改写再复查——
+  用来钉死「借用态页表被误释放」这一类致命错误。
+
+### 8.5 还没做
+
+- vfork 期间 launcher 是**冻结**的（这是 vfork 的定义）：占位页在应用 exec 的
+  30–50ms 里不呼吸。要恢复动画得把「启动窗口」从 launcher 主循环里拆出去
+  （独立 surface / 让子进程自己先画占位页），成本远大于收益，先记录。
+- 启动门闸 `gate_release` 之后应用侧 `font_init` 仍要等约 1.4–1.5s（files
+  1477ms、music 987ms）——这是**既有的**门闸写入/轮询开销，与 vfork 无关，
+  但它是目前应用启动耗时里最大的一块。

@@ -1011,7 +1011,7 @@ fn run_pkg_file(path: &str) -> bool {
             p.as_ptr() as usize,
             0,
         ];
-        let pid = kunxrt::process::fork() as isize;
+        let pid = kunxrt::process::vfork() as isize;
         if pid == 0 {
             syscall3(SYS_EXECVE, cmd.as_ptr() as usize, argv.as_ptr() as usize, 0);
             syscall1(SYS_EXIT, 127);
@@ -1059,7 +1059,7 @@ fn run_pkg_by_name(name: &[u8]) -> bool {
             nm.as_ptr() as usize,
             0,
         ];
-        let pid = kunxrt::process::fork() as isize;
+        let pid = kunxrt::process::vfork() as isize;
         if pid == 0 {
             syscall3(SYS_EXECVE, cmd.as_ptr() as usize, argv.as_ptr() as usize, 0);
             syscall1(SYS_EXIT, 127);

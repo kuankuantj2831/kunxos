@@ -317,6 +317,8 @@ const MAP_FIXED_NOREPLACE: u32 = 0x100000;
 /// `clone` 标志位。
 const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_VM: u64 = 0x0000_0100;
+/// vfork：父进程阻塞到子进程 execve/退出，子进程共享父进程地址空间。
+const CLONE_VFORK: u64 = 0x0000_4000;
 
 /// `futex` 操作码。
 const FUTEX_WAIT: u32 = 0;
@@ -2481,6 +2483,14 @@ fn sys_clone(f: &mut TrapFrame) -> i64 {
     let tls = f.x[13] as usize;
     let child_tidptr = f.x[14] as usize;
 
+    if flags & CLONE_VFORK != 0 {
+        // vfork 语义（glibc vfork / posix_spawn：CLONE_VM|CLONE_VFORK|SIGCHLD）：
+        // 子进程借用父进程地址空间，父进程阻塞到子进程 execve 或退出。
+        // 此前这条路径落到下面的「完整 fork」分支 —— 功能上能跑（地址空间
+        // 被 COW 复制一份），但每次启动要白付一整份页表拷贝，且没人知道
+        // 调用方已经按 vfork 的约定写了代码（父子共享状态的假设不成立）。
+        return process::vfork(f as *mut TrapFrame as usize) as i64;
+    }
     if flags & CLONE_THREAD == 0 {
         // 标准 fork 语义（如 clone(SIGCHLD)）：父返回子 pid，子返回 0。
         return process::fork(f as *mut TrapFrame as usize) as i64;

@@ -907,7 +907,9 @@ fn open_file(full: &[u8], name: &[u8]) {
                 argv[0] = a0.as_ptr() as usize;
                 argv[1] = a1.as_ptr() as usize;
                 argv[2] = 0;
-                let pid = kunxrt::process::fork() as i32;
+                // vfork：子进程只填栈上缓冲 + execve（符合 vfork 约束，
+                // 省掉整份地址空间复制）。
+                let pid = kunxrt::process::vfork() as i32;
                 if pid == 0 {
                     syscall3(SYS_EXECVE, a0.as_ptr() as usize, argv.as_ptr() as usize, 0);
                     syscall1(SYS_EXIT, 127);

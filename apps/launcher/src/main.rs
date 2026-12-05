@@ -7472,8 +7472,10 @@ fn count_pixels() -> usize {
 // ==================== 进程原语 ====================
 
 /// fork：经 clone(SIGCHLD) 实现；成功父进程返回子 pid，子进程返回 0，失败返回负 errno。
+/// vfork：启动子进程只做 setuid + execve，不碰堆 —— 正好符合 vfork 的约束，
+/// 省掉一整份地址空间复制（3700 页 COW 建表）。
 unsafe fn fork() -> isize {
-    kunxrt::process::fork() as isize
+    kunxrt::process::vfork() as isize
 }
 
 /// execve：替换当前进程映像；失败返回负 errno。
