@@ -2800,9 +2800,29 @@ fn rebuild_brightness_lut(level: u32) {
 /// 整屏 memcpy 降到矩形级拷贝。
 /// 亮度 < 100（含开机/解锁渐亮期 B8 的有效亮度）时经 LUT 查表缩放
 /// （级别改变时重建，避免每帧每像素乘除）。
+/// 显存是否归 launcher 所有。
+///
+/// 应用进前台（启动转场完成 / 恢复完成）后 `/dev/fb0` 归应用独占：launcher
+/// 只允许在「非前台」或「恢复转场中」（应用仍 SIGSTOP，由 launcher 画放大
+/// 动画帧）时写显存。
+///
+/// `render_frame()` 在纯前台态已经早退，但 `flip()` 曾经没有这层守卫 ——
+/// 启动完成帧里 `boot_fade_active()` 仍会置 `NEEDS_REDRAW`，主循环因此
+/// 走到「render_frame()（空转）+ flip()」，flip 把**停在占位页**的 BACK_BUF
+/// 整屏拷进 canvas。应用首帧已经上屏、且之后不再重绘（等输入），于是屏幕
+/// 永久停在紫色占位页 —— 表象「点开快启动应用，先闪一下界面随后只剩启动页」。
+fn launcher_owns_fb() -> bool {
+    !app_life::app_active() || app_life::in_resuming()
+}
+
 fn flip() {
     unsafe {
         if FB.is_null() {
+            return;
+        }
+        // 前台应用拥有显存：launcher 的 BACK_BUF 在此态是陈旧内容（占位页 /
+        // 上一屏桌面），整屏拷贝会把应用画面盖掉且没有任何后续重绘兜底。
+        if !launcher_owns_fb() {
             return;
         }
         // 有效亮度 = 用户亮度 × 渐亮 α（flip 施加模式）；非渐亮期恒等于
@@ -7284,6 +7304,11 @@ fn move_cursor_fb() {
             CURSOR_DIRTY = false;
             return;
         }
+        // 前台应用拥有显存（输入也归应用）：launcher 不得移动/重画自己的光标。
+        if !launcher_owns_fb() {
+            CURSOR_DIRTY = false;
+            return;
+        }
         // Hover changes redraw only the Dock band on an unobstructed, idle desktop.
         // Repainting wallpaper, widgets and text here stalls input at wide resolutions.
         let hover_idx = dock_hover_index(CURSOR_X, CURSOR_Y);
@@ -7400,6 +7425,10 @@ fn draw_cursor_overlay() {
     unsafe {
         if CURSOR_DRAWN || cursor_sprite::host_cursor() { return; }
         if !MOUSE_SEEN || FB.is_null() {
+            return;
+        }
+        // 前台应用拥有显存：launcher 往 FB 写光标会直接覆盖应用画面。
+        if !launcher_owns_fb() {
             return;
         }
         save_cursor_under(CURSOR_X, CURSOR_Y);

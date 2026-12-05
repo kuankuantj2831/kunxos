@@ -369,6 +369,19 @@ static mut FB_ACTIVE: bool = false;
 /// 死持有者自愈同模式）。
 static mut BUSY_TID: u32 = 0;
 
+/// 「呈现被 BUSY 拒绝、待属主补做」标志（见 [`fb_present`]）。
+///
+/// BUSY 期间到达的呈现请求**不能丢弃**：canvas 已持有最新像素，但只有
+/// 一次 present 的应用（首帧画完就等输入）没有下一次兜底 —— 丢了这帧，
+/// 屏幕上会永远停在别人的画面（launcher 占位页盖住应用首帧的表象）。
+/// 成立时把脏区留在 `app_dirty`，由**当前呈现属主**在自己提交结束、清
+/// BUSY 之后补一次呈现。
+static mut DEFERRED_PRESENT: bool = false;
+
+/// 被拒的呈现请求数 / 补呈现成功次数（诊断，只打印前几次避免刷屏）。
+static mut PRESENT_REJECTS: u32 = 0;
+static mut PRESENT_REPLAYS: u32 = 0;
+
 /// 缩放合成用的源 X 坐标预计算表：`init` 时按屏幕宽度堆分配（每列一项）。
 ///
 /// composite 的子矩形恒先与屏幕求交（sub ⊆ screen），列数 ≤ 屏幕宽，因此
@@ -675,7 +688,37 @@ pub fn last_stage_us() -> (u64, u64, u64) {
 ///      prev_app、页翻转、清 BUSY。
 ///
 /// 首次调用后进入应用驱动模式（`FB_ACTIVE = true`），定时器 IRQ 不再自行翻转。
+///
+/// BUSY 期间的请求不丢弃：脏区并入 `app_dirty` 并置 [`DEFERRED_PRESENT`]，
+/// 由当前属主在提交阶段结束、清 BUSY 后补一次呈现（见下方的包装循环）。
 pub fn fb_present(rects: &[Rect]) -> bool {
+    let mut presented = fb_present_once(rects);
+    // 补呈现：只由「真正完成了一次呈现」的调用执行 —— 它此刻就是刚清掉
+    // BUSY 的属主，canvas 持有最新像素，直接再走一遍完整流程即可上屏。
+    // 被拒的调用返回 false，不在这里空转（否则会立刻再撞同一个 BUSY）。
+    // 预算 2 次：补呈现自己也可能被更后来的呈现挤掉，那时标志会再次置位，
+    // 交给那个属主收尾；有界循环避免两个任务互相「补」成深度递归。
+    let mut budget = 2;
+    while presented && budget > 0 {
+        if unsafe { !DEFERRED_PRESENT } {
+            break;
+        }
+        unsafe { DEFERRED_PRESENT = false };
+        budget -= 1;
+        presented = fb_present_once(&[]);
+        if presented {
+            unsafe {
+                if PRESENT_REPLAYS < 4 {
+                    PRESENT_REPLAYS += 1;
+                    crate::uart_send_str("[present] 补呈现完成\n");
+                }
+            }
+        }
+    }
+    presented
+}
+
+fn fb_present_once(rects: &[Rect]) -> bool {
     unsafe {
         if C.width == 0 {
             return false;
@@ -687,11 +730,29 @@ pub fn fb_present(rects: &[Rect]) -> bool {
         // 交错会消费「旧数组 + 新 count」的撕裂组合并把 dirty_count 清 0
         //（本帧覆盖层丢失/残影）。BUSY 的查检与置位也在本窗口：像素阶段
         // 允许定时器抢占调度，另一任务重入 fb_present 时见 BUSY 直接放弃
-        // 本帧（其脏区留在 app_dirty，无丢失，下一次呈现消费）。
+        // 本帧（见下方延迟呈现：脏区不丢，由属主补做）。
         let saved = irq_save();
         if BUSY_TID != 0 {
             // 属主已死（像素阶段被 kill）：复位接管，否则 BUSY 永久卡死。
             if crate::sched_cfs::tid_alive(BUSY_TID) {
+                // 不能丢帧：canvas 已写好的像素只有在 present 后才上屏，
+                // 而单次绘制的应用（首帧后等输入）没有下一次 present 兜底。
+                // 把本帧脏区并入 app_dirty 并挂延迟呈现，属主提交结束、
+                // 清 BUSY 后由它补做（像素搬运要开中断，不能在这里做）。
+                for r in rects {
+                    merge_rect(&mut C.app_dirty, &mut C.app_dirty_count, *r);
+                }
+                DEFERRED_PRESENT = true;
+                if PRESENT_REJECTS < 4 {
+                    PRESENT_REJECTS += 1;
+                    crate::uart_send_str("[present] 被拒 tid=");
+                    crate::print_dec(crate::sched_cfs::current_tid() as u64);
+                    crate::uart_send_str(" owner=");
+                    crate::print_dec(BUSY_TID as u64);
+                    crate::uart_send_str(" rects=");
+                    crate::print_dec(rects.len() as u64);
+                    crate::uart_send_str(" → 挂延迟呈现\n");
+                }
                 irq_restore(saved);
                 return false;
             }
