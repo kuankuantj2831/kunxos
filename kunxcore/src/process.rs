@@ -1197,19 +1197,36 @@ pub fn current_root() -> usize {
     unsafe { PROCESSES[pid as usize].pt.ttbr0 }
 }
 
-/// 替换当前进程的地址空间（execve 使用）。
+/// 替换当前进程的地址空间（execve 使用）。旧地址空间归本进程所有，换掉即释放。
+pub fn replace_address_space(pid: u32, new_pt: alloc::boxed::Box<vm::ProcPageTable>) {
+    release_address_space(pid, new_pt, true)
+}
+
+/// 替换当前进程的地址空间，`owns_old` 决定旧地址空间是否一并释放。
 ///
 /// 先安装新页表并把 TTBR0_EL1 切换到新根表（此时内核恒等映射在新根表中依然
 /// 有效），随后释放旧地址空间（用户数据页 + 私有页表），避免「先释放仍被
 /// TTBR0 引用的页表」造成的悬空。
-pub fn replace_address_space(pid: u32, new_pt: alloc::boxed::Box<vm::ProcPageTable>) {
+///
+/// `owns_old = false` 是 vfork 的语义：子进程只是**借用**父进程的地址空间，
+/// 它的 `execve` 必须只切换、绝不归还——那批用户页与根表仍归父进程，
+/// 释放掉父进程下次被调度就会命中已复用内存（data abort / 随机翻译错误）。
+pub fn release_address_space(
+    pid: u32,
+    new_pt: alloc::boxed::Box<vm::ProcPageTable>,
+    owns_old: bool,
+) {
     let new_ttbr0 = new_pt.ttbr0;
     unsafe {
         let p = &mut PROCESSES[pid as usize];
         let old_ttbr0 = p.pt.ttbr0;
         // 1) 先释放旧地址空间的**用户数据页**（物理页归还）。
         //    此刻仍运行在旧/新根表共有的内核恒等映射上，不触碰用户区，安全。
-        p.pt.free_user_pages();
+        //    借用态（vfork 尚未 exec 的子进程）记录为空，此处是 no-op；
+        //    根表归属父进程，见步骤 4 的 owns_old 判断。
+        if owns_old {
+            p.pt.free_user_pages();
+        }
         // 2) 把新页表整体移入进程表（含新 ttbr0）。移动语义：旧值（其堆记录
         //    表 Box 在 free_user_pages 清空记录后仍占 1.5MB）先 read 出来，
         //    新值 deref-move 写入（消费 new_pt 的 Box，不复制指针），再 drop
@@ -1228,7 +1245,10 @@ pub fn replace_address_space(pid: u32, new_pt: alloc::boxed::Box<vm::ProcPageTab
         //    ★顺序修正：此前先释放旧根表再切 TTBR0，窗口内 TTBR0 仍指向已
         //    归还的页表页——任何 IRQ/内存分配都会让翻译命中已复用内存（悬空
         //    页表 → data abort / 随机翻译错误）。先切后释放消除该窗口。
-        vm::free_process_tables(old_ttbr0);
+        //    `owns_old = false`：根表属于父进程，只切换不归还。
+        if owns_old {
+            vm::free_process_tables(old_ttbr0);
+        }
     }
 }
 

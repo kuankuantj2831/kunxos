@@ -2838,6 +2838,15 @@ fn flip() {
             mark_dirty(CUR_UNDER_X, CUR_UNDER_Y, CUR_UW as u32, CUR_UH as u32);
         }
         fb_submit_present();
+        // 首帧上屏：把「打开慢」拆成 字体/图标加载 与 首帧渲染 两段。
+        // 必须挂在这里——桌面首帧是进入主循环前直接 render+flip 的，
+        // 挂在循环里量到的是「第一次输入触发的重绘」，读数虚假。
+        if !BOOT_FRAME_LOGGED && BOOT_T0 != 0 {
+            BOOT_FRAME_LOGGED = true;
+            print("[boot] first_frame ");
+            print_dec(((now_us() - BOOT_T0) / 1000) as u32);
+            print("ms\n");
+        }
     }
 }
 
@@ -9224,15 +9233,9 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         if unsafe { NEEDS_REDRAW } {
             render_frame();
             flip();
-            unsafe {
-                // 首帧上屏：把「打开慢」拆成 字体/图标加载 与 首帧渲染 两段。
-                if !BOOT_FRAME_LOGGED && BOOT_T0 != 0 {
-                    BOOT_FRAME_LOGGED = true;
-                    print("[boot] first_frame ");
-                    print_dec(((now_us() - BOOT_T0) / 1000) as u32);
-                    print("ms\n");
-                }
-            }
+            // 首帧上屏的计时已移到 flip() 内部（此处只重绘，不一定首次上屏：
+            // 桌面首帧在进入主循环前就 flip 过了，挂在这里会把"第一次输入触发的
+            // 重绘"当成首帧，读数虚假）。
             // 整屏重绘后，把光标以 overlay 形式画回显存 FB（小脏区 present）。
             draw_cursor_overlay();
             unsafe {
