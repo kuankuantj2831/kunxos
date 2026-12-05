@@ -1199,6 +1199,16 @@ static mut BRIGHTNESS: u32 = 100;
 static mut BRIGHTNESS_LUT: [u32; 256] = [0; 256];
 /// 已生成 LUT 的亮度级别（u32::MAX = 尚未生成，首次 flip 时自动重建）。
 static mut BRIGHTNESS_LUT_LEVEL: u32 = u32::MAX;
+/// `BACK_BUF` 当前内容已烘焙进的屏幕亮度（u32::MAX = 未烘焙，flip 需施加 LUT）。
+///
+/// 由 `render_frame()` 每次整屏合成后声明：启动/返回转场写各自的烘焙亮度，
+/// 其余绘制（桌面、锁屏、按压、飞行、局部重绘）写 MAX。flip 据此决定
+/// 「直接 memcpy」还是「逐像素亮度 LUT」。
+///
+/// 必须跟着内容走而不是跟着 `MOTION.phase` 走：转场结束那一帧 phase 已回
+/// Idle，但 BACK_BUF 里还是已烘焙的转场末帧 —— 按 phase 判断会让整个桌面
+/// 再乘一次亮度（实测永久暗 15%，直到下一次桌面重绘）。
+static mut BACK_LVL: u32 = u32::MAX;
 static mut SHADE_OPEN: bool = false;
 static mut EDIT_MODE: bool = false;
 static mut EDIT_APP: usize = usize::MAX;
@@ -2867,19 +2877,21 @@ fn flip() {
         // 有效亮度 = 用户亮度 × 渐亮 α（flip 施加模式）；非渐亮期恒等于
         // BRIGHTNESS，与既有行为一致。
         //
-        // 启动转场期间 `BACK_BUF` 由 `launch_blit` 从**已烘焙亮度**的
-        // FRAME_BUF 整屏合成（见 `app_launch::darken_frame_buf`），内容就是
-        // 最终像素 —— 这里跳过逐像素亮度 LUT，整屏直接 memcpy。TCG 下这条
-        // LUT 路径是 100~140ms/帧（518400 px × 3 次查表），memcpy 只有 5ms，
-        // 正是启动转场 1.4~1.7s → 0.3~0.5s 的关键（docs/perf-baseline.md 8.5）。
-        let baked = app_launch::baked_back_lvl();
-        let lvl = baked.unwrap_or_else(current_flip_level);
-        if baked.is_none() && BRIGHTNESS_LUT_LEVEL != lvl {
+        // 启动/返回转场期间 `BACK_BUF` 由**已烘焙亮度**的合成源整屏生成
+        // （启动：FRAME_BUF + 瓦片；返回：DESK_BUF + 应用末帧），内容就是
+        // 最终像素 —— `render_frame` 会把该亮度写进 `BACK_LVL`，这里据此
+        // 跳过逐像素亮度 LUT，整屏直接 memcpy。TCG 下这条 LUT 路径是
+        // 100~140ms/帧（518400 px × 3 次查表），memcpy 只有 5ms，正是转场
+        // 从 1.4~1.9s 掉到 0.4~0.5s 的关键（docs/perf-baseline.md 8.5）。
+        let baked_lvl = BACK_LVL;
+        let baked = baked_lvl != u32::MAX;
+        let lvl = if baked { baked_lvl } else { current_flip_level() };
+        if !baked && BRIGHTNESS_LUT_LEVEL != lvl {
             rebuild_brightness_lut(lvl);
         }
         // 内容已是最终像素（亮度已烘焙，或亮度本来就是 100%）= 不需要逐像素
         // 调制，所有拷贝路径退化为纯 memcpy。
-        let skip_lut = baked.is_some() || lvl >= 100;
+        let skip_lut = baked || lvl >= 100;
         if DIRTY_COUNT == 0 && !DIRTY_FULL {
             DIRTY_FULL = true;
         }
@@ -7125,6 +7137,8 @@ fn handle_lock_input(g: Gesture) -> bool {
 
 fn render_frame() {
     unsafe {
+        // 声明「接下来画的 BACK_BUF 内容不含亮度」；转场分支合成完再改写。
+        BACK_LVL = u32::MAX;
         // 锁屏态：静态锁定整屏渲染锁屏；跟手/解锁/锁定转场期间先画桌面，
         // 再把锁屏整层按 LOCK_LAYER_OFF 平移（滑出露出桌面 / 滑入覆盖）。
         if LOCKED {
@@ -7149,6 +7163,8 @@ fn render_frame() {
                     MOTION.cur_fade,
                     MOTION.cur_stretch,
                 );
+                // launch_blit 从已烘焙亮度的快照 + 瓦片合成，输出即最终像素。
+                BACK_LVL = app_launch::bake_level_for(Phase::Launch);
             }
             Phase::Return => {
                 if app_launch::desk_prerendered() {
@@ -7159,6 +7175,7 @@ fn render_frame() {
                         MOTION.cx,
                         MOTION.cy,
                     );
+                    BACK_LVL = app_launch::bake_level_for(Phase::Return);
                 } else {
                     zoom_blit(MOTION.cur_scale, MOTION.cx, MOTION.cy, MOTION.cur_fade);
                 }
@@ -7436,6 +7453,8 @@ fn move_cursor_fb() {
 /// 整屏拷贝 + 逐像素亮度 LUT。光标若在顶部区域内，重绘后由
 /// draw_cursor_overlay() 重新叠画，避免脏区覆盖吃掉光标。
 fn redraw_status_bar_fast() {
+    // 局部分支画的是未烘焙像素（时间文本），flip 必须对这块施加亮度 LUT。
+    unsafe { BACK_LVL = u32::MAX };
     unsafe {
         draw_status_bar();
         mark_dirty(0, 0, display_w() as u32, STATUS_H as u32);
@@ -9391,7 +9410,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             flip();
             let tr_t2 = now_us();
             unsafe {
-                if MOTION.phase == Phase::Launch {
+                if MOTION.phase == Phase::Launch || MOTION.phase == Phase::Return {
                     TR_RENDER_SUM += tr_t1.saturating_sub(tr_t0);
                     TR_FLIP_SUM += tr_t2.saturating_sub(tr_t1);
                     TR_COPY_SUM += FLIP_COPY_US;
@@ -9433,7 +9452,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         let elapsed = now_us().saturating_sub(frame_start);
         // [诊断] 启动转场逐帧统计：工作/周期/两段耗时，转场结束时汇总一行。
         unsafe {
-            if MOTION.phase == Phase::Launch {
+            if MOTION.phase == Phase::Launch || MOTION.phase == Phase::Return {
                 if TR_FRAMES > 0 {
                     let period = frame_start.saturating_sub(TR_PREV_START);
                     TR_PERIOD_SUM += period;
@@ -9449,7 +9468,9 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                 }
             } else if TR_FRAMES > 0 {
                 let n = TR_FRAMES as u64;
-                print("[perf] 转场帧 n=");
+                print("[perf] 转场帧 kind=");
+                print_dec(app_launch::trans_kind());
+                print(" n=");
                 print_dec(TR_FRAMES);
                 print(" 工作avg=");
                 print_dec((TR_WORK_SUM / n / 1000) as u32);

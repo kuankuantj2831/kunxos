@@ -303,6 +303,11 @@ pub fn desk_bake_for_return() {
         let t0 = now_us();
         draw_desktop_full();
         DESK_BUF.copy_from_slice(&BACK_BUF);
+        // 亮度一并烘焙：返回转场各帧只做合成 + memcpy，flip 不再扫 LUT
+        // （3 帧 × 100ms → 3 × 15ms）。这里在应用前台空闲期，成本无感。
+        let level = super::current_flip_level();
+        bake_buf(&mut DESK_BUF[..], level);
+        DESK_BAKED_LVL = level;
         DESK_PRERENDERED = true;
         print("[motion] 返回桌面预烘焙 ");
         print_dec(((now_us() - t0) / 1000) as u32);
@@ -593,15 +598,33 @@ static mut LAUNCH_TILE: [u32; LAUNCH_TILE_DIM * LAUNCH_TILE_DIM] = [0; LAUNCH_TI
 /// BACK_BUF 会被桌面重绘覆盖成未烘焙内容，标记必须失效。
 static mut LAUNCH_LVL: u32 = u32::MAX;
 
-/// 启动转场期间「BACK_BUF 已是含亮度的最终像素」时返回该亮度，否则 None。
-pub fn baked_back_lvl() -> Option<u32> {
+/// 本次返回转场已烘焙进 FRAME_BUF / DESK_BUF 的屏幕亮度（u32::MAX = 未烘焙）。
+static mut RETURN_LVL: u32 = u32::MAX;
+/// `DESK_BUF` 空闲期预烘焙时记录的亮度。返回时亮度与它不一致（用户在设置里
+/// 改过亮度）就必须重绘桌面再烘焙 —— 烘焙是不可逆的，无法从旧表反推。
+static mut DESK_BAKED_LVL: u32 = u32::MAX;
+
+/// 启动 / 返回转场合成源的烘焙亮度（u32::MAX = 该转场未烘焙）。
+///
+/// 由 `render_frame` 在合成完 BACK_BUF 后写进主循环的 `BACK_LVL`
+/// —— 亮度判断必须跟着**内容**走而不是跟着 phase 走：转场结束的那一帧
+/// phase 已回 Idle，BACK_BUF 里仍是（已烘焙的）转场末帧，若此时按未烘焙
+/// 处理再扫一遍 LUT，整个桌面会永久暗一档（实测 ×0.85²）。
+pub fn bake_level_for(phase: Phase) -> u32 {
     unsafe {
-        let lvl = LAUNCH_LVL;
-        if MOTION.phase != Phase::Launch || lvl == u32::MAX {
-            None
-        } else {
-            Some(lvl)
+        match phase {
+            Phase::Launch => LAUNCH_LVL,
+            Phase::Return => RETURN_LVL,
+            _ => u32::MAX,
         }
+    }
+}
+
+/// 就地把整块缓冲乘屏幕亮度（返回转场的桌面 / 应用末帧各一次）。
+fn bake_buf(buf: &mut [u32], level: u32) {
+    let lut = level_lut(level);
+    for c in buf.iter_mut() {
+        *c = apply_lut(lut, *c);
     }
 }
 
@@ -1058,7 +1081,12 @@ pub fn start_launch(app_idx: usize) {
         // 快照压暗 + 亮度一次化：launch_blit 每帧的「压暗桌面快照」背景在这里
         // 一次完成，输出即最终像素（见 darken_frame_buf 注释），转场各帧只做
         // memcpy —— flip 的逐像素亮度 LUT 也一并省掉。
-        darken_frame_buf(level);
+        //
+        // 打断返回转场时快照源是**已烘焙过亮度**的返回帧：再乘一次亮度会双双
+        // 压暗（桌面 ×0.85 又 ×0.85），所以只施加压暗（level=100 的表 =
+        // 165/255），结果仍等于正常启动转场的 ×0.55。
+        let src_baked = interrupt_return && RETURN_LVL != u32::MAX;
+        darken_frame_buf(if src_baked { 100 } else { level });
         // 预渲染应用图标瓦片（32x32 圆角图标），供启动动画放大使用。
         let app = &APPS[app_idx];
         TILE_MODE = true;
@@ -1080,6 +1108,7 @@ pub fn start_launch(app_idx: usize) {
             .max(display_h() as i32 - cy);
         let cover_px = (need * 2 + 16) as u32; // 覆盖全屏的边长（px）
         let target = (cover_px * SCALE_1 / ICON_SIZE as u32).max(SCALE_1 + 1);
+        TRANS_KIND = 1;
         MOTION.phase = Phase::Launch;
         MOTION.app = app_idx;
         MOTION.cx = cx;
@@ -1134,21 +1163,30 @@ pub fn start_return(app_idx: usize) {
         // 返回转场桌面（2026-10-18 上滑退出卡顿修复）：优先复用应用前台
         // 空闲期预烘焙的 DESK_BUF（desk_bake_for_return）——launcher 在
         // 应用前台期间持续运行且不渲染桌面，烘焙结果与应用退出时刻的
-        // 桌面完全一致。仅未烘焙/壁纸变化时才在手势路径上整屏重渲染
-        //（TCG 下 ~百毫秒级 TFF 图标重绘 = 上滑退出「卡一下」的主因）。
-        if !DESK_PRERENDERED || wp_changed {
+        // 桌面完全一致。仅未烘焙/壁纸变化/亮度变化时才在手势路径上整屏
+        // 重渲染（TCG 下 ~百毫秒级 TFF 图标重绘 = 上滑退出「卡一下」的主因；
+        // 亮度变化同理：预烘焙的 DESK_BUF 已按旧亮度定死，无法逆推）。
+        let level = super::current_flip_level();
+        if !DESK_PRERENDERED || wp_changed || DESK_BAKED_LVL != level {
             let t_r0 = now_us();
             draw_desktop_full();
             let t_r1 = now_us();
             DESK_BUF.copy_from_slice(&BACK_BUF);
+            bake_buf(&mut DESK_BUF[..], level);
+            DESK_BAKED_LVL = level;
             DESK_PRERENDERED = true;
             print("[motion] 返回桌面兜底渲染 ");
             print_dec(((t_r1 - t_r0) / 1000) as u32);
             print("ms（未命中预烘焙）\n");
         }
+        // 应用末帧同样烘焙亮度：此后转场各帧由「已烘焙桌面 + 已烘焙应用帧」
+        // 合成，BACK_BUF 即最终像素，flip 直接 memcpy。
+        bake_buf(&mut FRAME_BUF[..], level);
+        RETURN_LVL = level;
         // 恢复基准 = 全屏：首帧先把整幅桌面恢复进 BACK_BUF 再合成应用帧。
         DESK_RET_PREV = [0, 0, display_w() as i32 - 1, display_h() as i32 - 1];
         let (hx, hy) = icon_center(app_idx);
+        TRANS_KIND = 2;
         MOTION.phase = Phase::Return;
         MOTION.t0 = now_us();
         MOTION.cx = hx;
@@ -1164,6 +1202,13 @@ pub fn start_return(app_idx: usize) {
 
 /// 转场帧统计：统计每次启动/返回转场的实际渲染帧数，转场结束时打印一行。
 static mut TRANS_FRAMES: u32 = 0;
+/// 当前转场种类（1 = 启动，2 = 返回）：统计只按 phase 区分，而打印发生在
+/// 转场结束（phase 已回 Idle）之后，需要它标注这一行属于哪种转场。
+static mut TRANS_KIND: u32 = 0;
+
+pub fn trans_kind() -> u32 {
+    unsafe { TRANS_KIND }
+}
 
 /// 指定应用是否正在打断动画（飞出/飞回）中 —— 桌面上该图标原位被隐藏，
 /// 由飞行动画绘制在飞行位置上。
