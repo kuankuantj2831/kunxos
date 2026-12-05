@@ -52,6 +52,10 @@ static mut TR_PREV_START: u64 = 0;
 // 亮度 LUT 扫描（lvl<100 时的逐像素路径）单帧耗时，用来盯住这条慢路径。
 static mut TR_LUT_SUM: u64 = 0;
 static mut TR_LUT_N: u32 = 0;
+/// LUT 扫描发生时的运动阶段位掩码（bit = MOTION.phase as u32）：bit3=Launch
+/// bit1=PressIn bit2=PressOut bit0=Idle（占位页/桌面帧）。用来分清「转场里
+/// 还有 LUT」还是「LUT 只剩按压帧/占位页帧」。
+static mut TR_LUT_MASK: u32 = 0;
 
 /// 启动计时：`k_main` 入口记起点，首帧上屏时打印 `[boot] first_frame <ms>ms`。
 ///
@@ -1408,8 +1412,6 @@ use kunxrt::syscall::syscall3;
 
 use kunxrt::syscall::syscall4;
 
-use kunxrt::syscall::syscall5;
-
 use kunxrt::syscall::syscall6;
 
 // ==================== 基础 I/O ====================
@@ -2705,6 +2707,14 @@ fn boot_fade_flip_level(_now: u64) -> u32 {
     }
 }
 
+/// 当前 flip 本应施加的有效亮度（含开机/解锁渐亮 α）。
+///
+/// 转场烘焙用同一个入口取值，保证「烘焙进缓存的亮度」与「flip 本该施加的
+/// 亮度」是同一个数——否则关掉 flip 的亮度 LUT 后画面会偏亮/偏暗。
+fn current_flip_level() -> u32 {
+    boot_fade_flip_level(mono_us())
+}
+
 /// 解锁转场期把渐亮烘焙进 BACK_BUF（只压暗桌面，随后绘制的锁屏层不受影响）：
 /// 256 项 LUT 帧级重建 + 一遍过查表（无逐像素乘除），上滑露出的桌面从暗到亮
 /// 点起；已达全亮（α=1）时零开销直通。
@@ -2856,10 +2866,20 @@ fn flip() {
         }
         // 有效亮度 = 用户亮度 × 渐亮 α（flip 施加模式）；非渐亮期恒等于
         // BRIGHTNESS，与既有行为一致。
-        let lvl = boot_fade_flip_level(mono_us());
-        if BRIGHTNESS_LUT_LEVEL != lvl {
+        //
+        // 启动转场期间 `BACK_BUF` 由 `launch_blit` 从**已烘焙亮度**的
+        // FRAME_BUF 整屏合成（见 `app_launch::darken_frame_buf`），内容就是
+        // 最终像素 —— 这里跳过逐像素亮度 LUT，整屏直接 memcpy。TCG 下这条
+        // LUT 路径是 100~140ms/帧（518400 px × 3 次查表），memcpy 只有 5ms，
+        // 正是启动转场 1.4~1.7s → 0.3~0.5s 的关键（docs/perf-baseline.md 8.5）。
+        let baked = app_launch::baked_back_lvl();
+        let lvl = baked.unwrap_or_else(current_flip_level);
+        if baked.is_none() && BRIGHTNESS_LUT_LEVEL != lvl {
             rebuild_brightness_lut(lvl);
         }
+        // 内容已是最终像素（亮度已烘焙，或亮度本来就是 100%）= 不需要逐像素
+        // 调制，所有拷贝路径退化为纯 memcpy。
+        let skip_lut = baked.is_some() || lvl >= 100;
         if DIRTY_COUNT == 0 && !DIRTY_FULL {
             DIRTY_FULL = true;
         }
@@ -2874,7 +2894,7 @@ fn flip() {
         let tr_c0 = now_us();
         if DIRTY_FULL {
             if FB_W == display_w() && FB_H == display_h() && FB_STRIDE_PX == display_w() {
-                if lvl >= 100 {
+                if skip_lut {
                     core::ptr::copy_nonoverlapping(BACK_BUF.as_ptr(), FB, display_w() * display_h());
                 } else {
                     // [诊断] 只计 LUT 扫描本身，与 flip 的其余部分分开。
@@ -2889,6 +2909,7 @@ fn flip() {
                     }
                     TR_LUT_SUM = TR_LUT_SUM.saturating_add(now_us().saturating_sub(tl0));
                     TR_LUT_N += 1;
+                    TR_LUT_MASK |= 1u32 << (MOTION.phase as u32);
                 }
             } else {
                 let w = FB_W.min(display_w());
@@ -2896,10 +2917,14 @@ fn flip() {
                 for y in 0..h {
                     for x in 0..w {
                         let p = BACK_BUF[y * display_w() + x];
-                        let r = BRIGHTNESS_LUT[((p >> 16) & 0xFF) as usize];
-                        let g = BRIGHTNESS_LUT[((p >> 8) & 0xFF) as usize];
-                        let b = BRIGHTNESS_LUT[(p & 0xFF) as usize];
-                        *FB.add(y * FB_STRIDE_PX + x) = (r << 16) | (g << 8) | b;
+                        *FB.add(y * FB_STRIDE_PX + x) = if skip_lut {
+                            p
+                        } else {
+                            let r = BRIGHTNESS_LUT[((p >> 16) & 0xFF) as usize];
+                            let g = BRIGHTNESS_LUT[((p >> 8) & 0xFF) as usize];
+                            let b = BRIGHTNESS_LUT[(p & 0xFF) as usize];
+                            (r << 16) | (g << 8) | b
+                        };
                     }
                 }
             }
@@ -2918,7 +2943,7 @@ fn flip() {
                     continue;
                 }
                 let rw = (x1 - x0) as usize;
-                if lvl >= 100 {
+                if skip_lut {
                     for y in y0..y1 {
                         core::ptr::copy_nonoverlapping(
                             BACK_BUF.as_ptr().add(y as usize * display_w() + x0 as usize),
@@ -2927,6 +2952,7 @@ fn flip() {
                         );
                     }
                 } else {
+                    let tl0 = now_us();
                     for y in y0..y1 {
                         for x in 0..rw {
                             let p = BACK_BUF[y as usize * display_w() + (x0 as usize + x)];
@@ -2937,6 +2963,9 @@ fn flip() {
                                 (r << 16) | (g << 8) | b;
                         }
                     }
+                    TR_LUT_SUM = TR_LUT_SUM.saturating_add(now_us().saturating_sub(tl0));
+                    TR_LUT_N += 1;
+                    TR_LUT_MASK |= 1u32 << (MOTION.phase as u32);
                 }
             }
         }
@@ -9444,7 +9473,9 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                     print_dec((TR_LUT_SUM / TR_LUT_N as u64 / 1000) as u32);
                     print("ms（");
                     print_dec(TR_LUT_N);
-                    print(" 帧）\n");
+                    print(" 帧 phase掩码=");
+                    print_dec(TR_LUT_MASK);
+                    print("）\n");
                 }
                 TR_FRAMES = 0;
                 TR_WORK_SUM = 0;
@@ -9456,6 +9487,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                 TR_IOCTL_SUM = 0;
                 TR_LUT_SUM = 0;
                 TR_LUT_N = 0;
+                TR_LUT_MASK = 0;
                 TR_FLIP_SUM = 0;
                 TR_PREV_START = 0;
             }
