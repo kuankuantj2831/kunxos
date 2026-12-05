@@ -55,6 +55,8 @@ static mut TR_PREV_START: u64 = 0;
 /// 旧打点因此完全看不见翻页帧 —— 而正是这一类「桌面整屏动画」在亮度
 /// <100 时要整屏扫描亮度表，是 6~9fps 的现场。
 static mut TR_KIND: u32 = 0;
+/// `draw_page_at` 当前的整数水平偏移（小组件玻璃/整块贴图按「静止位置」做键用）。
+static mut PAGE_DRAW_SHIFT: i32 = 0;
 // 亮度扫描已整体搬到内核合成器（`canvas→back` 时施加），launcher 侧不再有
 // 这条慢路径，`[perf] LUT扫描` 打点随之移除；内核侧要看亮度开销就读
 // `compositor::last_stage_us()` 的阶段 1/2 分解。
@@ -4349,6 +4351,9 @@ fn draw_page_at(page: usize, offset: i32) {
     if offset <= -(display_w() as i32) || offset >= display_w() as i32 {
         return;
     }
+    // 小组件玻璃/整块贴图的键要的是「静止位置」：记下本页当前的整数平移量，
+    // 由 draw_widget_glass_cached / widget_tile_blit 减掉（见那里的注释）。
+    unsafe { PAGE_DRAW_SHIFT = offset };
     unsafe {
         let cols = GRID_COLS;
         let mut placed = [PlacedItem::zero(); MAX_PAGE_ITEMS];
@@ -4759,9 +4764,13 @@ unsafe fn dock_hover_rect(dx: i32, dy: i32) -> (i32, i32, i32) {
 // ==================== 小组件毛玻璃缓存 ====================
 //
 // 小组件背景玻璃的模糊源只有壁纸（网格布局保证玻璃采样区无其他内容），
-// 键 = (调色板, 主题)。翻页动画/拖动/壁纸淡化期间模糊源是相邻页像素，
-// 退化为实时玻璃。五类小组件各占一个槽位（第二页 4 个小组件同帧重绘，
-// 单槽会逐帧互相踢出缓存）。
+// 键 = (调色板, 主题, 静止几何)。五类小组件各占一个槽位（第二页 4 个小组件
+// 同帧重绘，单槽会逐帧互相踢出缓存）。
+//
+// 几何键必须用「静止位置」（减 `PAGE_DRAW_SHIFT`）：翻页/拖动时整页按偏移
+// 平移，直接拿 x 做键会让缓存永不命中 —— 实测那样每个小组件每帧要实算一次
+// 模糊，时钟 36~51ms、相册 38~52ms。壁纸是整屏固定的，平移不改变采样结果，
+// 所以静止位置的键在动画期同样成立。
 const WG_CACHE_W: usize = 320;
 const WG_CACHE_H: usize = 160;
 static mut WGT_GLASS_BUF: [[u32; WG_CACHE_W * WG_CACHE_H]; 5] =
@@ -4779,15 +4788,114 @@ fn widget_glass_slot(kind: WidgetKind) -> usize {
     }
 }
 
+// ==================== 小组件整块贴图（翻页/拖动期） ====================
+//
+// 翻页时整页按偏移逐帧重绘，小组件是最大的单项：实测时钟 36~51ms、
+// 相册 38~52ms、天气 13~19ms、日历 7~16ms，五个加起来占一帧渲染的 70%。
+// 玻璃背景缓存救不了它 —— 缓存只覆盖背景，表盘/大字号/相册图仍在逐帧画。
+//
+// 这里改成「整块快照」：动画期首次绘制时把画进 BACK_BUF 的小组件整块拷到
+// 贴图槽，之后每帧只做一次 memcpy（几万像素 ≈ 0.2ms）。键里的几何用静止
+// 位置（减 PAGE_DRAW_SHIFT），否则平移量一变键就变、缓存永不命中；键含
+// 秒级时间戳，时钟秒针最多每秒重建一次。
+//
+// 不复用上面的玻璃缓存：玻璃缓存要留给静止态（若被整块贴图覆盖，翻页结束
+// 那一帧五个小组件的玻璃全 Miss，会多出 150ms 的收尾卡顿）。
+static mut WGT_TILE_BUF: [[u32; WG_CACHE_W * WG_CACHE_H]; 5] =
+    [[0; WG_CACHE_W * WG_CACHE_H]; 5];
+static mut WGT_TILE_KEY: [((u32, u32, u32), bool, i32, i32, i32, i32, u32); 5] =
+    [((u32::MAX, u32::MAX, u32::MAX), false, 0, 0, 0, 0, 0); 5];
+
+/// 动画期尝试用整块贴图顶替重绘；命中并贴好返回 true。
+fn widget_tile_blit(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32) -> bool {
+    unsafe {
+        if !(PAGE_ANIM || PAGE_DRAG)
+            || w <= 0
+            || h <= 0
+            || w as usize > WG_CACHE_W
+            || h as usize > WG_CACHE_H
+        {
+            return false;
+        }
+        let slot = widget_glass_slot(kind);
+        let secs = (wall_us() / 1_000_000) as u32;
+        let key = (
+            wallpaper_colors(),
+            THEME_DARK,
+            x - PAGE_DRAW_SHIFT,
+            y,
+            w,
+            h,
+            secs,
+        );
+        if WGT_TILE_KEY[slot] != key {
+            return false;
+        }
+        let wu = w as usize;
+        for row in 0..h as usize {
+            let dy = y + row as i32;
+            if dy < 0 || dy >= display_h() as i32 {
+                continue;
+            }
+            // 水平裁剪：拖到半屏外时只贴可见那段。
+            let c0 = if x < 0 { (-x) as usize } else { 0 };
+            let c1 = if x + w as i32 > display_w() as i32 {
+                (display_w() as i32 - x) as usize
+            } else {
+                wu
+            };
+            if c0 >= c1 {
+                continue;
+            }
+            let src = row * wu + c0;
+            let dst = dy as usize * display_w() + (x as usize + c0);
+            BACK_BUF[dst..dst + (c1 - c0)]
+                .copy_from_slice(&WGT_TILE_BUF[slot][src..src + (c1 - c0)]);
+        }
+        true
+    }
+}
+
+/// 刚画完一帧小组件后把它的整块像素存进贴图槽。
+fn widget_tile_capture(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        if !(PAGE_ANIM || PAGE_DRAG)
+            || w <= 0
+            || h <= 0
+            || w as usize > WG_CACHE_W
+            || h as usize > WG_CACHE_H
+            || x < 0
+            || y < 0
+            || x + w > display_w() as i32
+            || y + h > display_h() as i32
+        {
+            return;
+        }
+        let slot = widget_glass_slot(kind);
+        let wu = w as usize;
+        for row in 0..h as usize {
+            let src = (y as usize + row) * display_w() + x as usize;
+            let dst = row * wu;
+            WGT_TILE_BUF[slot][dst..dst + wu].copy_from_slice(&BACK_BUF[src..src + wu]);
+        }
+        WGT_TILE_KEY[slot] = (
+            wallpaper_colors(),
+            THEME_DARK,
+            x - PAGE_DRAW_SHIFT,
+            y,
+            w,
+            h,
+            (wall_us() / 1_000_000) as u32,
+        );
+    }
+}
+
 /// 命中缓存时按行恢复小组件玻璃背景；未命中时实算并回填。
 fn draw_widget_glass_cached(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32, r: i32) {
     unsafe {
         let slot = widget_glass_slot(kind);
         let wu = w as usize;
-        if PAGE_ANIM
-            || PAGE_DRAG
-            || PAGE_OFFSET != 0.0
-            || wallpaper_fade_active()
+        if wallpaper_fade_active()
             || wu > WG_CACHE_W
             || h as usize > WG_CACHE_H
             || x < 0
@@ -4800,7 +4908,12 @@ fn draw_widget_glass_cached(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32, r:
         }
         // 键含几何 (x,y,w,h)：小组件增删/网格切换改变布局后旧玻璃自动失效
         // （否则恢复的是旧位置模糊出的壁纸，内容错位）。
-        let key = (wallpaper_colors(), THEME_DARK, x, y, w, h);
+        //
+        // **几何必须用「静止位置」**：翻页/拖动时 draw_page_at 把整页按 offset
+        // 平移后调用，x 每帧都变；直接拿 x 做键会让缓存永远不命中（实测动画期
+        // 退化为逐帧实时模糊 = 33ms/个，占翻页帧 145ms 里的 130ms）。减掉
+        // 当前页的整数偏移后键恒定，恢复的是壁纸模糊 —— 正是静止时的样子。
+        let key = (wallpaper_colors(), THEME_DARK, x - PAGE_DRAW_SHIFT, y, w, h);
         if WGT_GLASS_KEY[slot] == key {
             for row in 0..h as usize {
                 let src = row * wu;
@@ -5405,6 +5518,10 @@ fn draw_widget_battery(x: i32, y: i32, w: i32, _h: i32) {
 }
 
 fn draw_widget(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32, wc: i32, hc: i32) {
+    // 翻页/拖动期：命中整块贴图就只贴不画（见 widget_tile_blit 的说明）。
+    if widget_tile_blit(kind, x, y, w, h) {
+        return;
+    }
     let r = widget_radius(wc, hc);
     if unsafe { EDIT_MODE } {
         // 编辑模式：浅色实心玻璃 + 浅灰描边（避免每帧模糊开销）。
@@ -5419,6 +5536,8 @@ fn draw_widget(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32, wc: i32, hc: i3
         WidgetKind::Gallery => draw_widget_gallery(x, y, w, h),
         WidgetKind::Battery => draw_widget_battery(x, y, w, h),
     }
+    // 画完就快照：下一帧若仍在动画期且键不变，直接贴这块像素。
+    widget_tile_capture(kind, x, y, w, h);
 }
 
 /// 小组件点击 → 启动对应应用。
