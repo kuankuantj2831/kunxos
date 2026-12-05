@@ -37,6 +37,43 @@ def select_gpu(requested, kernel):
     return "ramfb"
 
 
+# 判断已构建镜像是否过期时扫描的源码范围（刻意不扫 target/、build/，
+# 否则镜像自身的时间戳会一直比镜像新，检测退化成「每次启动都重编」）。
+SOURCE_ROOTS = ("kunxcore", "apps", "shared", "kunxserv", "kunxinit",
+                "kunxhal", "kunxsec", "kunxpkg", "wireless", "kos", "rootfs")
+SOURCE_SUFFIXES = frozenset({".rs", ".toml", ".ld", ".ttf", ".py"})
+SKIP_DIR_NAMES = frozenset({"target", "build", ".git", "run-logs", "node_modules"})
+
+
+def newest_source_mtime():
+    """源码树里最新的修改时间（秒）。"""
+    newest = 0.0
+    for name in SOURCE_ROOTS:
+        base = ROOT / name
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIR_NAMES]
+            for filename in filenames:
+                if Path(filename).suffix not in SOURCE_SUFFIXES:
+                    continue
+                try:
+                    newest = max(newest, (Path(dirpath) / filename).stat().st_mtime)
+                except OSError:
+                    continue
+    return newest
+
+
+def image_is_stale(kernel):
+    """镜像不存在，或其源码有更新，都算过期。"""
+    if not kernel.is_file():
+        return True
+    try:
+        return newest_source_mtime() > kernel.stat().st_mtime
+    except OSError:
+        return False
+
+
 def main():
     if os.name != "nt":
         raise SystemExit("This launcher requires Windows; use make run-gui on Linux.")
@@ -54,6 +91,13 @@ def main():
     args = parser.parse_args()
     built_kernel = ROOT / "build/windows/target" / "riscv64gc-unknown-none-elf/release/rust-kernel"
     if args.build:
+        subprocess.run([sys.executable, str(ROOT / "tools/test_display.py"),
+                        "--build-only", "--all-apps", "--build-dir", str(ROOT / "build/windows")], check=True)
+        args.kernel = built_kernel
+    elif args.kernel is None and image_is_stale(built_kernel):
+        # 这是「改了代码却看不到变化」最常见的成因：启动脚本只看镜像文件在不在，
+        # 不看它是不是比源码旧，于是几个月前的镜像被反复启动。
+        print("[build] 源码比镜像新，正在重编 build/windows（首次约几分钟）...", flush=True)
         subprocess.run([sys.executable, str(ROOT / "tools/test_display.py"),
                         "--build-only", "--all-apps", "--build-dir", str(ROOT / "build/windows")], check=True)
         args.kernel = built_kernel
