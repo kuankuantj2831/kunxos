@@ -1568,6 +1568,26 @@ fn sys_ioctl(f: &mut TrapFrame) -> i64 {
             }
             0
         }
+        // FBIO_SET_BRIGHTNESS / FBIO_GET_BRIGHTNESS：屏幕亮度的唯一控制点。
+        // 合成器持有真值并在 canvas→back 拷贝时统一施加，客户端只画原始像素，
+        // 因此这里既不需要应用重绘、也不会与其他应用重复压暗。
+        devfs::FBIO_SET_BRIGHTNESS | devfs::FBIO_GET_BRIGHTNESS => {
+            if !matches!(vfs::open_rdev(fd), Some(r) if (r >> 16) == devfs::FB_MAJOR) {
+                return ENOTTY;
+            }
+            if request == devfs::FBIO_GET_BRIGHTNESS {
+                return compositor::brightness() as i64;
+            }
+            if arg == 0 {
+                return EINVAL;
+            }
+            let mut b = [0u8; 4];
+            if unsafe { copy_from_user(arg, &mut b) } == 0 {
+                return EFAULT;
+            }
+            compositor::set_brightness(u32::from_le_bytes(b));
+            0
+        }
         // 音频参数 ioctl：TONE / RING_START / ACQUIRE / RELEASE / SET_ROUTE
         // 的入参由用户缓冲传入（前 8 字节），先拷入再分发给 /dev/audio 驱动。
         devfs::AUDIO_IOCTL_TONE

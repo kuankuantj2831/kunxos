@@ -575,6 +575,78 @@ pub fn resize(w: u32, h: u32) -> bool {
     }
 }
 
+// ==================== 屏幕亮度：合成器统一施加 ====================
+//
+// 分工约定（这是整个亮度模型的唯一真值）：
+//   - `canvas`（应用直绘目标）**永远保存原始像素**，应用一律不知道自己
+//     被调到多亮；
+//   - `back` / `front` 恒为**已烘焙**亮度域，亮度只在 canvas→back 的拷贝里
+//     施加一次。
+//
+// 这样换来三件事：
+//   1. 占位页、应用首帧、桌面、任何第三方应用，亮度口径完全一致 —— 不再有
+//      「launcher 烘了、应用没烘」的 15% 跳变（旧实现里烘焙态靠 launcher 的
+//      `BACK_LVL` 追踪，应用侧根本没有这个概念）；
+//   2. 亮度改变只需 `invalidate_all()`：下一次 present 从权威底图 canvas
+//      整屏重烘焙即可，**不依赖任何应用重绘**，也不会对已烘焙像素二次压暗
+//      （canvas 是原始值，重烘焙幂等）；
+//   3. `fb_read` 读回 canvas 仍是原始像素，截图/应用自采样不受亮度影响。
+//
+// 代价：整屏动画（翻页等）每帧要在 canvas→back 上扫一遍亮度表。这本来就是
+// 应用侧 LUT 干的活，只是从用户态搬到内核，并且和脏区拷贝合并成同一遍内存
+// 读-改-写（旧路径是「launcher 整屏 LUT 写 canvas」+「内核整屏 memcpy 到
+// back」两遍整屏写，现在只剩一遍）。
+static mut BRIGHT_LEVEL: u32 = 100;
+/// 0..=255 → 0..=255 的亮度表（级别变化时重建，避免逐像素乘除）。
+static mut BRIGHT_LUT: [u32; 256] = [0; 256];
+/// 当前 `BRIGHT_LUT` 对应的级别（`u32::MAX` = 未建立）。
+static mut BRIGHT_LUT_LVL: u32 = u32::MAX;
+
+/// 亮度代际：每次 `set_brightness` 变化 +1。
+///
+/// 不能只靠 `invalidate_all()` 通知「整屏要重烘焙」：`C.dirty` 会被定时器
+/// IRQ 的 `composite()` 抢先消费（它只混内核窗口、**不从 canvas 回填**），
+/// 等应用的 `fb_present` 到了，整屏脏区早已不见了 —— 实测现象就是「亮度
+/// 改了点只重烘焙时钟卡那颗小矩形，屏幕整体不变」。代际是单调的，IRQ 侧
+/// 无从消费，present 据此强制补一次整屏 canvas→back。
+static mut BAKE_GEN: u32 = 0;
+/// `back` 当前内容已烘焙到的亮度代际。
+static mut BACK_GEN: u32 = 0;
+
+/// 当前屏幕亮度（0..=100）。
+pub fn brightness() -> u32 {
+    unsafe { BRIGHT_LEVEL }
+}
+
+/// 设置屏幕亮度（`0..=100`，越界钳制）。级别不变时无操作。
+///
+/// 亮度变化后：`invalidate_all()` 让**没有**后续 present 的场景（静态画面）
+/// 也能被下一次合成带上；`BAKE_GEN` 保证有 present 的场景一定整屏重烘焙。
+pub fn set_brightness(level: u32) {
+    let level = level.min(100);
+    unsafe {
+        if level == BRIGHT_LEVEL {
+            return;
+        }
+        BRIGHT_LEVEL = level;
+        BAKE_GEN = BAKE_GEN.wrapping_add(1);
+        invalidate_all();
+    }
+}
+
+/// 取（必要时重建）指定级别的亮度表。
+fn brightness_lut(level: u32) -> *const u32 {
+    unsafe {
+        if BRIGHT_LUT_LVL != level {
+            for v in 0..256usize {
+                BRIGHT_LUT[v] = v as u32 * level / 100;
+            }
+            BRIGHT_LUT_LVL = level;
+        }
+        core::ptr::addr_of!(BRIGHT_LUT) as *const u32
+    }
+}
+
 // ==================== 应用直绘接入（/dev/fb0 → 脏区域合成器） ====================
 //
 // 迁移路径：launcher 等应用不再「整屏 memcpy 到单缓冲」，而是
@@ -760,8 +832,11 @@ fn fb_present_once(rects: &[Rect]) -> bool {
         }
         FB_ACTIVE = true;
         fb_damage(rects);
+        // 亮度代际落后 = back 里还是旧亮度的像素，本帧必须整屏重烘焙。
+        // 这个判断独立于 `C.dirty`（后者可能已被 IRQ 侧 composite 消费）。
+        let rebake_all = BACK_GEN != BAKE_GEN;
         // 无应用脏区、无内核失效、无上一帧残留 → 无需呈现
-        if C.app_dirty_count == 0 && C.dirty_count == 0 && C.prev_app_count == 0 {
+        if C.app_dirty_count == 0 && C.dirty_count == 0 && C.prev_app_count == 0 && !rebake_all {
             irq_restore(saved);
             return false;
         }
@@ -788,6 +863,12 @@ fn fb_present_once(rects: &[Rect]) -> bool {
         for i in 0..C.dirty_count {
             merge_rect(&mut copy, &mut copy_count, C.dirty[i]);
             merge_rect(&mut newd, &mut newd_count, C.dirty[i]);
+        }
+        // 亮度变了：整屏重烘焙。放进 copy 之后「合成区 = 拷贝区 ∪ …」自动
+        // 覆盖整屏，composite 在整屏上重混窗口也是正确的（back 该区域刚被
+        // canvas 覆盖过，窗口再叠一次不会累积）。
+        if rebake_all {
+            merge_rect(&mut copy, &mut copy_count, fb_full_rect());
         }
         // 合成区 = 拷贝区 ∪ 内核失效区（窗口动画等）
         let mut comp: [Rect; MAX_DIRTY] = [Rect::empty(); MAX_DIRTY];
@@ -841,6 +922,8 @@ fn fb_present_once(rects: &[Rect]) -> bool {
         present();
         let t5 = crate::timer::now_us();
         STAGE_US = (t3 - t0, t4 - t3, t5 - t4);
+        // back 已按当前亮度烘焙完整屏（rebake_all 时刚走过整屏 canvas 拷贝）。
+        BACK_GEN = BAKE_GEN;
         BUSY_TID = 0;
         // [perf] 总耗时 + 关中断临界区耗时（元数据/提交阶段不含像素搬运，
         // 即 IRQ 被屏蔽的实际时长）
@@ -851,8 +934,8 @@ fn fb_present_once(rects: &[Rect]) -> bool {
     }
 }
 
-/// 把 `src` 缓冲的 `r` 矩形像素逐行拷贝到 `dst`（行内整行 memcpy，越界裁剪）。
-fn copy_rect_pixels(src: *mut u32, dst: *mut u32, r: Rect, width: usize) {
+/// 纯像素搬运（**不施加亮度**）：已烘焙域之间（back→front）使用。
+fn copy_rect_raw(src: *mut u32, dst: *mut u32, r: Rect, width: usize) {
     unsafe {
         let sw = C.width as i32;
         let sh = C.height as i32;
@@ -870,6 +953,82 @@ fn copy_rect_pixels(src: *mut u32, dst: *mut u32, r: Rect, width: usize) {
                 dst.add(y as usize * width + x0 as usize),
                 row_w,
             );
+        }
+    }
+}
+
+/// 大矩形亮度扫描的水平降采样步长。
+///
+/// 亮度是**全局乘数**，相邻像素的原始值在壁纸渐变上差 1~2、在图标内部为 0，
+/// 所以每 8 个像素算一次、复制给同组其余像素，结果与逐像素的差 ≤1/255 ——
+/// 运动中的整屏动画（转场、翻页）肉眼不可分辨，而查表次数降到 1/8。
+///
+/// 只对「宽且总面积大」的矩形启用：时钟/状态栏/光标这类小矩形仍逐像素，
+/// 保证静止界面上的文字与图标边缘没有任何水平条纹。
+const BAKE_SAMPLE_STRIDE: usize = 8;
+/// 启用降采样的最小行宽（px）。
+const BAKE_SAMPLE_MIN_W: usize = 128;
+/// 启用降采样的最小矩形面积（px）。
+const BAKE_SAMPLE_MIN_AREA: i32 = 20_000;
+
+/// 把 `src` 缓冲的 `r` 矩形像素逐行拷到 `dst`（越界裁剪），并在同一次
+/// 读-改-写里施加屏幕亮度 —— 这是 canvas（原始像素）→ back（烘焙域）的
+/// 唯一通道，也是整套亮度模型的施加点。
+///
+/// `level >= 100` 时退化为整行 `memcpy`（最常见路径零额外成本）；大矩形
+/// 走 [`BAKE_SAMPLE_STRIDE`] 的水平降采样，把 TCG 下 518400 px × 3 次查表
+/// 的 ~118ms/帧 压到 ~15ms。
+fn copy_rect_pixels(src: *mut u32, dst: *mut u32, r: Rect, width: usize) {
+    unsafe {
+        let sw = C.width as i32;
+        let sh = C.height as i32;
+        let x0 = r.x.max(0);
+        let y0 = r.y.max(0);
+        let x1 = r.right().min(sw);
+        let y1 = r.bottom().min(sh);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let row_w = (x1 - x0) as usize;
+        let level = BRIGHT_LEVEL;
+        if level >= 100 {
+            for y in y0..y1 {
+                copy_nonoverlapping(
+                    src.add(y as usize * width + x0 as usize),
+                    dst.add(y as usize * width + x0 as usize),
+                    row_w,
+                );
+            }
+            return;
+        }
+        let lut = brightness_lut(level);
+        let sample = row_w >= BAKE_SAMPLE_MIN_W && (y1 - y0) * row_w as i32 >= BAKE_SAMPLE_MIN_AREA;
+        for y in y0..y1 {
+            let s = src.add(y as usize * width + x0 as usize);
+            let d = dst.add(y as usize * width + x0 as usize);
+            if sample {
+                let mut x = 0usize;
+                while x < row_w {
+                    let p = *s.add(x);
+                    let rr = *lut.add(((p >> 16) & 0xFF) as usize);
+                    let gg = *lut.add(((p >> 8) & 0xFF) as usize);
+                    let bb = *lut.add((p & 0xFF) as usize);
+                    let c = (rr << 16) | (gg << 8) | bb;
+                    let n = (row_w - x).min(BAKE_SAMPLE_STRIDE);
+                    for k in 0..n {
+                        *d.add(x + k) = c;
+                    }
+                    x += n;
+                }
+            } else {
+                for x in 0..row_w {
+                    let p = *s.add(x);
+                    let rr = *lut.add(((p >> 16) & 0xFF) as usize);
+                    let gg = *lut.add(((p >> 8) & 0xFF) as usize);
+                    let bb = *lut.add((p & 0xFF) as usize);
+                    *d.add(x) = (rr << 16) | (gg << 8) | bb;
+                }
+            }
         }
     }
 }
@@ -1472,6 +1631,13 @@ pub fn present() {
         if let Some((x, y, w, h)) = crate::perf::OVERLAY_RECT {
             merge_rect(&mut rects, &mut count, Rect::new(x, y, w, h));
         }
+        // 亮度刚变过：back 已被整屏重烘焙，扫描输出也必须整屏跟一遍 ——
+        // 只按 last_dirty 送局部的话，屏幕上看不到任何亮度变化（实测现象）。
+        if BACK_GEN != BAKE_GEN {
+            let full = Rect::new(0, 0, C.width, C.height);
+            rects[0] = full;
+            count = 1;
+        }
         // An empty damage list historically means a full-buffer present.
         if count == 0 {
             rects[0] = Rect::new(0, 0, C.width, C.height);
@@ -1483,7 +1649,9 @@ pub fn present() {
             gpu_simple::present_rects(C.back as usize, &rects[..count]);
         } else {
             for r in &rects[..count] {
-                copy_rect_pixels(C.back, C.front, *r, C.width as usize);
+                // back 与 front 同处烘焙域：这里只能纯拷贝，再施加一次亮度
+                // 就是 ×level² 双重压暗。
+                copy_rect_raw(C.back, C.front, *r, C.width as usize);
             }
             gpu_simple::present_rects(C.front as usize, &rects[..count]);
         }

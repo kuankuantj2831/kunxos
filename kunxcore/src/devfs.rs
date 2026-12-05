@@ -61,6 +61,11 @@ pub const FBIO_PUT_DAMAGE: u32 = 0x4602;
 pub const FBIO_PRESENT: u32 = 0x4603;
 /// Versioned display metrics; layout and refresh are independent of legacy fb ABI.
 pub const FBIO_DISPLAY_INFO: u32 = 0x4604;
+/// FBIO_SET_BRIGHTNESS：写入 u32 屏幕亮度（0..=100），由合成器统一施加。
+/// 应用只画原始像素，亮度在这个入口改一次即对全屏（含所有应用）生效。
+pub const FBIO_SET_BRIGHTNESS: u32 = 0x4606;
+/// FBIO_GET_BRIGHTNESS：把当前亮度作为 ioctl 返回值给出（不写用户缓冲）。
+pub const FBIO_GET_BRIGHTNESS: u32 = 0x4607;
 
 /// Modem 控制请求码（ioctl）：查询调制解调器是否存在（1=存在）。
 pub const MODEM_IOCTL_PRESENT: u32 = 0x4800;
