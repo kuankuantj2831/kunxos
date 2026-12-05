@@ -15,14 +15,14 @@
 #![allow(static_mut_refs)]
 #![allow(dead_code)]
 
-use kunxui::{cursor_overlay_move, cursor_overlay_redraw};
 use kunxui::ttf_text;
 // 共享系统导航（底部导航栏 / 全面屏手势）。
 use kunxui::nav as sys_nav;
 // 共享错误提示状态（横幅绘制见 draw_error_banner）。
 use kunxui::error_ui as err_ui;
-// 共享光标 overlay 快速路径（鼠标移动不整屏重绘）。
-// 光标 overlay 统一走 kunxui 的单一实现（原 shared/cursor_overlay.rs 副本已删除）
+// 共享光标 overlay 快速路径（鼠标移动不整屏重绘）：本进程自带 /dev/fb0 映射，
+// 走 kunxui 的显式帧缓冲上下文版本（无参版本用 kunxui 自己的 FB_PTR，这里为空）。
+// 底层实现仍只有 kunxui 一份；wrapper 见 `cursor_overlay_redraw()`。
 // ==================== 系统调用号（AArch64 asm-generic） ====================
 
 const SYS_READ: usize = 63;
@@ -371,6 +371,35 @@ fn fb_present_rects(rects: &[(i32, i32, u32, u32)]) {
         }
         syscall3(SYS_IOCTL, FB_FD as usize, FBIO_PRESENT, dbuf.as_ptr() as usize);
     }
+}
+
+/// 整屏重绘后把光标 overlay 画回显存（本应用自己的帧缓冲映射）。
+///
+/// 只转发到 kunxui 的显式上下文实现 —— 不要在壳子体内写同名调用，
+/// 那会变成自递归（`debt_guard` 的 SELF_CALL 检查会拦）。
+fn cursor_overlay_redraw() {
+    let rect = kunxui::cursor_overlay_redraw_fb(
+        unsafe { FB_PTR },
+        unsafe { FB_STRIDE_PX },
+        unsafe { FB_W } as i32,
+        unsafe { FB_H } as i32,
+        unsafe { CUR_X },
+        unsafe { CUR_Y },
+    );
+    fb_present_rects(&[rect]);
+}
+
+/// 光标移动快速路径：恢复旧位置 → 备份新位置 → 画箭头，并提交两个小矩形。
+fn cursor_overlay_move() {
+    let rects = kunxui::cursor_overlay_move_fb(
+        unsafe { FB_PTR },
+        unsafe { FB_STRIDE_PX },
+        unsafe { FB_W } as i32,
+        unsafe { FB_H } as i32,
+        unsafe { CUR_X },
+        unsafe { CUR_Y },
+    );
+    fb_present_rects(&rects);
 }
 
 // ==================== 绘制原语 ====================

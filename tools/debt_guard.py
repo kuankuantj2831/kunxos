@@ -33,6 +33,21 @@ MUST_USE_CRATE = {
 PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]*shared/([^"/]+))"\]')
 FN_DEF = re.compile(r"^(?:pub )?fn ([a-z_][a-z0-9_]*)", re.MULTILINE)
 
+# 函数体「只有一句调用自己」的壳子：恒为无限递归。
+#
+# 真实事故（commit 5b37a50 合并光标双实现时）：把
+#     fn cursor_overlay_redraw() { cursor_overlay::overlay_redraw(..); }
+# 机械替换成
+#     fn cursor_overlay_redraw() { cursor_overlay_redraw(); }
+# 调用点全部解析到本地壳子 → 尾调用被 LLVM 优化成 `j .`，store 启动即死循环
+# （系统其余部分仍在跑，表面看像整机卡死）。编译器不报错，只能静态闸门守。
+SELF_CALL = re.compile(
+    r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?fn\s+([a-z_][a-z0-9_]*)\s*\(([^)]*)\)[^{;]*\{\s*"
+    r"(?://[^\n]*\n\s*)*"
+    r"(?:let\s+[^=;=]+=\s*)?\1\s*\([^;]*\)\s*;\s*\}",
+    re.MULTILINE,
+)
+
 # 这些函数名重复出现是合理的（不同应用各自的业务逻辑），不纳入告警
 FN_ALLOWLIST = {
     "main", "k_main", "render", "layout", "handle_event", "on_event",
@@ -52,18 +67,29 @@ def gui_apps():
 def scan():
     violations = []
     fn_locations = defaultdict(list)
+    self_calls = []
     allowed_apps = gui_apps()
 
-    for src in sorted(APPS.glob("*/src/**/*.rs")):
+    sources = sorted(APPS.glob("*/src/**/*.rs")) + sorted((ROOT / "shared").glob("*.rs"))
+    for src in sources:
         text = src.read_text(encoding="utf-8", errors="replace")
         rel = src.relative_to(ROOT).as_posix()
+        is_app = rel.startswith("apps/")
 
-        for full, name in PATH_ATTR.findall(text):
-            if name in MUST_USE_CRATE:
-                violations.append((rel, name, full))
+        if is_app:
+            for full, name in PATH_ATTR.findall(text):
+                if name in MUST_USE_CRATE:
+                    violations.append((rel, name, full))
+
+        # 方法体里 `fn f(&mut self, ..) { f(..) }` 调的是自由函数 f，不是自己；
+        # 只有不带 self 的壳子才是真自递归。
+        for name, params in SELF_CALL.findall(text):
+            if "self" in params:
+                continue
+            self_calls.append((rel, name))
 
         app = rel.split("/")[1]
-        if "/shared/" not in rel and app in allowed_apps:
+        if is_app and "/shared/" not in rel and app in allowed_apps:
             for fn in FN_DEF.findall(text):
                 if fn not in FN_ALLOWLIST:
                     fn_locations[fn].append(rel)
@@ -72,11 +98,11 @@ def scan():
         fn: files for fn, files in fn_locations.items()
         if len({f.split("/")[1] for f in files}) >= 3
     }
-    return violations, duplicated
+    return violations, duplicated, self_calls
 
 
 def main():
-    violations, duplicated = scan()
+    violations, duplicated, self_calls = scan()
 
     print("=" * 68)
     print("KunxOS 技术债闸门")
@@ -88,17 +114,24 @@ def main():
             print(f"  {rel}: shared/{name}")
         print("\n  改为 `use kunxui::{模块};`（或在 Cargo.toml 加 kunxui 依赖）。")
 
+    if self_calls:
+        print(f"\n[ERROR] {len(self_calls)} 处函数体只有一句「调用自己」（无限递归）：")
+        for rel, name in self_calls:
+            print(f"  {rel}: fn {name}()")
+        print("\n  迁移共享实现时，wrapper 体内也要指向 kunxui 的实现；"
+              "可直接删掉 wrapper，改 `use kunxui::{name};`。")
+
     if duplicated:
         print(f"\n[WARN] {len(duplicated)} 个函数在 3 个以上应用中被重复定义：")
         for fn, files in sorted(duplicated.items(), key=lambda kv: -len(kv[1]))[:12]:
             print(f"  fn {fn:<26} {len(files)} 处")
         print("\n  若属通用绘制/几何/输入逻辑，应下沉到 shared/ 并由 kunxui 导出。")
 
-    if not violations and not duplicated:
+    if not violations and not duplicated and not self_calls:
         print("\n通过：共享层边界完好，未发现跨应用重复实现。")
 
     print()
-    return 1 if violations else 0
+    return 1 if (violations or self_calls) else 0
 
 
 if __name__ == "__main__":

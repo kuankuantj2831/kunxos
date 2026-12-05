@@ -66,6 +66,39 @@ use kunxui::error_ui as err_ui;
   / `cursor_overlay_move()`。两者逻辑本就逐行等价（都校验 `host_cursor`、
   都 restore→save→draw），且这些应用传入的 `FB_PTR/FB_W/CUR_X` 本来就是
   kunxui 的静态量，所以是纯等价替换。`debt_guard` 已把该文件名加入禁止列表。
+  合并时 store 的转发壳子被替换成了自递归（见下一节），已于 2026-12-05 修正。
+
+## 迁移时踩过的坑：wrapper 变成「调用自己」
+
+`5b37a50` 合并光标双实现时，store 里原本是「转发壳子」：
+
+```rust
+fn cursor_overlay_redraw() {
+    cursor_overlay::overlay_redraw(/* FB_PTR, display_w(), CUR_X, CUR_Y */);
+    fb_present_rects(&[cursor_overlay::under_rect(CUR_X, CUR_Y)]);
+}
+```
+
+机械替换后壳子内部也变成了同名的 kunxui 函数：
+
+```rust
+fn cursor_overlay_redraw() { cursor_overlay_redraw(); }   // 无限递归
+fn cursor_overlay_move()   { let rects = cursor_overlay_move(); }
+```
+
+本地定义遮蔽了 `use kunxui::*` 的导入，所有调用点都解析到这个壳子上去；
+LLVM 把尾递归优化成 `j .`（一条跳回自身的指令），于是 **store 一启动就死在
+第一次 `cursor_overlay_redraw()`**：日志停在 `[store] 回退本地软件目录`，
+之后整机再无输出。它不是内核死锁——QEMU 寄存器采样显示系统仍在跑（定时器
+中断、launcher 继续调度），只是 launcher 停在应用启动占位页等首帧，看起来
+像整机卡死。定位方式：monitor `info registers` 反复采样 PC，拿到用户态 PC
+后对二进制做带行表反汇编（`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`），
+`j .` 直接被标注为壳子的函数行。
+
+修法：删掉壳子，改 `use kunxui::{cursor_overlay_move, cursor_overlay_redraw};`
+——和 settings / calculator 一致。`debt_guard.py` 新增 `SELF_CALL` 检查：
+函数体只有一句调用自己（且不带 `self`，排除 trait 方法调自由函数的正常写法）
+即构建失败，防止这类静默死循环再出现。
 
 ## 仍然存在的欠债（下一步）
 

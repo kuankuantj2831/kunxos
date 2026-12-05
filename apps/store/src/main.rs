@@ -2487,13 +2487,37 @@ fn ease_fosl(t: f32) -> f32 {
     Y[i] + (Y[i + 1] - Y[i]) * (t * 8.0 - i as f32)
 }
 
+/// 光标 overlay：本进程自带 /dev/fb0 映射（STORE_FB），kunxui 的 `FB_PTR`
+/// 在这里是空的，所以必须走显式的「帧缓冲上下文」版本，不能调无参版本
+/// （无参版本检查 `FB_PTR.is_null()` 后静默返回，光标会凭空消失）。
+///
+/// ★ 这两个壳子只做转发：迁移脚本曾把壳子体内也改成同名调用，形成
+///   `fn cursor_overlay_redraw() { cursor_overlay_redraw(); }` 的自递归
+///   （尾调用被 LLVM 优化成 `j .`），store 启动即死循环。
+///   `tools/debt_guard.py` 的 SELF_CALL 检查就是守这一条。
 fn cursor_overlay_redraw() {
-    cursor_overlay_redraw();
+    let rect = kunxui::cursor_overlay_redraw_fb(
+        unsafe { STORE_FB },
+        display_w(),
+        display_w() as i32,
+        display_h() as i32,
+        unsafe { CUR_X },
+        unsafe { CUR_Y },
+    );
+    fb_present_rects(&[rect]);
 }
 
 fn cursor_overlay_move() {
     // 移动光标并把新旧位置区以小脏矩形提交呈现（不再整屏提交）。
-    let rects = cursor_overlay_move();
+    let rects = kunxui::cursor_overlay_move_fb(
+        unsafe { STORE_FB },
+        display_w(),
+        display_w() as i32,
+        display_h() as i32,
+        unsafe { CUR_X },
+        unsafe { CUR_Y },
+    );
+    fb_present_rects(&rects);
 }
 
 fn store_poll_key() -> bool {
@@ -2574,9 +2598,13 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
     let input = unsafe { open("/dev/input/event0", O_RDONLY | O_NONBLOCK) };
 
     store_status_init();
-    store_redraw();
-    store_flip();
-    cursor_overlay_redraw();
+    // 只画一次首帧，且必须在字体加载之后 —— `ttf_text::font_init()` 末尾会
+    // 等 launcher 的启动门闸（/data/oobe/.launch_gate 变 "1"）放行，放行是
+    // launcher 画完启动占位页之后的事。此前「先画一帧 → 加载字体 → 再画」，
+    // 首次绘制落在门闸之前，会把 launcher 的占位页判定基线污染成应用自己的
+    // 画面（`fb_matches` 自比较恒等），占位页随后整屏盖在应用上不再撤走。
+    // 与 settings 同样的取舍：字体加载期间屏幕由占位页覆盖，没有黑窗，
+    // 整屏提交也少一次。
     ttf_text::font_init();
     // 标题字体按需加载（font_init 不再自动带粗体）：商店标题栏走粗体，显式加载。
     ttf_text::font_init_bold();

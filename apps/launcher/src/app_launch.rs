@@ -1490,6 +1490,14 @@ fn draw_placeholder(app_idx: usize, baseline: &[u32; 12]) {
         let ox = (display_w() as i32 - s) / 2;
         let oy = (display_h() as i32 - s) / 2;
         draw_app_icon(app, ox, oy, s);
+        // ★ 翻转前复核基线：整屏填充 + 图标绘制是 0.5M 像素的软渲染，TCG
+        // 下可达数百毫秒；快启动应用（store 字体 28ms）恰好能在这段时间里
+        // 把首帧提交上屏。只在进函数时核对一次，占位页的 flip 会晚到并把
+        // 应用首帧整屏盖掉，之后无人再重画 —— 表象「点开应用只看到启动页」。
+        // 这里再核对一次：基线已偏离 = 应用首帧已在显存，直接放弃本次占位。
+        if !fb_matches(baseline) {
+            return;
+        }
         flip();
         // B10：武装呼吸态。基线在占位页上屏**之后**采样（12 个采样点均在
         // 图标与骨架区之外），应用首帧写入显存后采样偏离即自动停止。

@@ -2,6 +2,7 @@
 import atexit
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -84,7 +85,16 @@ def monitor_option(address):
 
 
 def launcher_layout(log):
+    """解析 launcher 的布局行。
+
+    注意：内核串口没有输出锁，内核后台线程的日志可能插进用户态 write 的
+    中间（实测 `cy=3` + `KunxOffice bssid=...`），把坐标值劈成两半。此时
+    `int()` 会抛异常让整轮回归中断。这里要求数值后面紧跟空白/行尾，被污染的
+    行整行丢弃（该应用会记 SKIP），绝不猜一个错误坐标去点击。
+    """
     tiles, docks, folders, contents = {}, {}, {}, {}
+    number = re.compile(r"^(-?\d+)(?=\s|$)")
+    dropped = 0
     for line in bytes(log).decode("utf-8", "replace").splitlines():
         fields = line.split()
         if len(fields) < 5 or fields[0] != "[launcher]":
@@ -95,11 +105,22 @@ def launcher_layout(log):
         values = dict(part.split("=", 1) for part in fields[3:] if "=" in part)
         if not {"cx", "cy"} <= values.keys():
             continue
-        point = (int(values["cx"]), int(values["cy"]))
+        cx = number.match(values["cx"])
+        cy = number.match(values["cy"])
+        if not cx or not cy:
+            dropped += 1
+            continue
+        point = (int(cx.group(1)), int(cy.group(1)))
         if kind in ("tile", "folder"):
-            (tiles if kind == "tile" else folders)[key] = (int(values["page"]), *point)
+            page = number.match(values.get("page", ""))
+            if not page:
+                dropped += 1
+                continue
+            (tiles if kind == "tile" else folders)[key] = (int(page.group(1)), *point)
         else:
             (docks if kind == "dock" else contents)[key] = point
+    if dropped:
+        print("[test] layout: %d 行被内核日志污染，相关应用记为 SKIP" % dropped)
     return tiles, docks, folders, contents
 
 

@@ -1253,25 +1253,25 @@ static mut CUR_UNDER: [u32; CUR_UW * CUR_UH] = [0u32; CUR_UW * CUR_UH];
 static mut CUR_UNDER_X: i32 = -1;
 static mut CUR_UNDER_Y: i32 = -1;
 
-fn fb_px(x: i32, y: i32) -> u32 {
+fn fb_px(fb: *mut u32, stride_px: usize, w: i32, h: i32, x: i32, y: i32) -> u32 {
     unsafe {
-        if x < 0 || y < 0 || x >= FB_W as i32 || y >= FB_H as i32 {
+        if x < 0 || y < 0 || x >= w || y >= h {
             0
         } else {
-            *FB_PTR.add(y as usize * FB_STRIDE_PX + x as usize)
+            *fb.add(y as usize * stride_px + x as usize)
         }
     }
 }
 
-fn fb_set_px(x: i32, y: i32, color: u32) {
+fn fb_set_px(fb: *mut u32, stride_px: usize, w: i32, h: i32, x: i32, y: i32, color: u32) {
     unsafe {
-        if x >= 0 && y >= 0 && x < FB_W as i32 && y < FB_H as i32 {
-            *FB_PTR.add(y as usize * FB_STRIDE_PX + x as usize) = color;
+        if x >= 0 && y >= 0 && x < w && y < h {
+            *fb.add(y as usize * stride_px + x as usize) = color;
         }
     }
 }
 
-fn save_cursor_under(x: i32, y: i32) {
+fn save_cursor_under(fb: *mut u32, stride_px: usize, w: i32, h: i32, x: i32, y: i32) {
     unsafe {
         let sx = cursor_sprite::under_x(x);
         let sy = cursor_sprite::under_y(y);
@@ -1279,19 +1279,29 @@ fn save_cursor_under(x: i32, y: i32) {
         CUR_UNDER_Y = sy;
         for dy in 0..CUR_UH as i32 {
             for dx in 0..CUR_UW as i32 {
-                CUR_UNDER[(dy * CUR_UW as i32 + dx) as usize] = fb_px(sx + dx, sy + dy);
+                CUR_UNDER[(dy * CUR_UW as i32 + dx) as usize] =
+                    fb_px(fb, stride_px, w, h, sx + dx, sy + dy);
             }
         }
     }
 }
 
-fn restore_cursor_under() {
+fn restore_cursor_under(fb: *mut u32, stride_px: usize, w: i32, h: i32) {
     unsafe {
         let x = CUR_UNDER_X;
         let y = CUR_UNDER_Y;
+        // 首次 redraw 之前收到 move 时备份还是全 0：恢复会把 26x26 黑块写到
+        // (0,0) 附近（负坐标被裁剪）——跳过（下一整帧重绘自愈）。
+        if x < 0 || y < 0 {
+            return;
+        }
         for dy in 0..CUR_UH as i32 {
             for dx in 0..CUR_UW as i32 {
                 fb_set_px(
+                    fb,
+                    stride_px,
+                    w,
+                    h,
                     x + dx,
                     y + dy,
                     CUR_UNDER[(dy * CUR_UW as i32 + dx) as usize],
@@ -1301,17 +1311,9 @@ fn restore_cursor_under() {
     }
 }
 
-fn draw_cursor_fb() {
+fn draw_cursor_fb(fb: *mut u32, stride_px: usize, w: i32, h: i32, x: i32, y: i32) {
     unsafe {
-        cursor_sprite::draw_at(
-            FB_PTR,
-            FB_STRIDE_PX,
-            FB_W as i32,
-            FB_H as i32,
-            CUR_X,
-            CUR_Y,
-            None,
-        );
+        cursor_sprite::draw_at(fb, stride_px, w, h, x, y, None);
     }
 }
 
@@ -1343,17 +1345,13 @@ pub fn fb_present_rects(rects: &[(i32, i32, u32, u32)]) {
 /// 随后把光标区域作为小脏矩形提交呈现（flip 的整屏提交不含光标像素，
 /// 不补这次提交光标不会出现在扫描输出上）。
 pub fn cursor_overlay_redraw() {
-    if cursor_sprite::host_cursor() { return; }
+    if cursor_sprite::host_cursor() {
+        return;
+    }
     unsafe {
         if !FB_PTR.is_null() {
-            save_cursor_under(CUR_X, CUR_Y);
-            draw_cursor_fb();
-            fb_present_rects(&[(
-                CUR_UNDER_X,
-                CUR_UNDER_Y,
-                CUR_UW as u32,
-                CUR_UH as u32,
-            )]);
+            let rect = cursor_overlay_redraw_fb(FB_PTR, FB_STRIDE_PX, FB_W as i32, FB_H as i32, CUR_X, CUR_Y);
+            fb_present_rects(&[rect]);
         }
     }
 }
@@ -1364,22 +1362,68 @@ pub fn cursor_overlay_redraw() {
 /// 微秒级完成 —— 输入→画面延迟从「整屏提交数 ms + 等下一次全量重绘」降到
 /// 单次小矩形呈现。
 pub fn cursor_overlay_move() {
-    if cursor_sprite::host_cursor() { return; }
+    if cursor_sprite::host_cursor() {
+        return;
+    }
     unsafe {
         if FB_PTR.is_null() {
             return;
         }
-        let old = if CUR_UNDER_X >= 0 {
+        let rects = cursor_overlay_move_fb(FB_PTR, FB_STRIDE_PX, FB_W as i32, FB_H as i32, CUR_X, CUR_Y);
+        fb_present_rects(&rects);
+    }
+}
+
+// ---- 自带帧缓冲映射的应用用的显式上下文版本 ----
+//
+// store / settings / calculator 自己 open("/dev/fb0") + mmap（各自还有
+// LUT / 自定义 flip 路径），kunxui 的 FB_PTR/FB_FD/CUR_X 在这些进程里是空的。
+// 直接调无参版本会静默不画（`FB_PTR.is_null()` 早退）——光标就这么悄悄消失。
+// 下面两个函数把「画哪里、按什么尺寸、光标在哪」全部显式传进来，实现仍只有
+// 这一份；呈现由调用方用自己的 FBIO_PRESENT 提交（各自的 fd/脏区缓冲）。
+
+/// 整屏重绘后调用（显式帧缓冲）：备份光标下像素并画回显存，返回光标区脏矩形
+/// （调用方应把它提交呈现；`(0,0,0,0)` 表示未画，可忽略）。
+pub fn cursor_overlay_redraw_fb(
+    fb: *mut u32,
+    stride_px: usize,
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+) -> (i32, i32, u32, u32) {
+    if fb.is_null() || cursor_sprite::host_cursor() {
+        return (0, 0, 0, 0);
+    }
+    save_cursor_under(fb, stride_px, w, h, x, y);
+    draw_cursor_fb(fb, stride_px, w, h, x, y);
+    unsafe { (CUR_UNDER_X, CUR_UNDER_Y, CUR_UW as u32, CUR_UH as u32) }
+}
+
+/// 光标移动快速路径（显式帧缓冲），返回 `[旧位置区, 新位置区]` 供调用方提交。
+pub fn cursor_overlay_move_fb(
+    fb: *mut u32,
+    stride_px: usize,
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+) -> [(i32, i32, u32, u32); 2] {
+    if fb.is_null() || cursor_sprite::host_cursor() {
+        return [(0, 0, 0, 0); 2];
+    }
+    let old = unsafe {
+        if CUR_UNDER_X >= 0 {
             (CUR_UNDER_X, CUR_UNDER_Y, CUR_UW as u32, CUR_UH as u32)
         } else {
             (0, 0, 0, 0)
-        };
-        restore_cursor_under();
-        save_cursor_under(CUR_X, CUR_Y);
-        draw_cursor_fb();
-        let new = (CUR_UNDER_X, CUR_UNDER_Y, CUR_UW as u32, CUR_UH as u32);
-        fb_present_rects(&[old, new]);
-    }
+        }
+    };
+    restore_cursor_under(fb, stride_px, w, h);
+    save_cursor_under(fb, stride_px, w, h, x, y);
+    draw_cursor_fb(fb, stride_px, w, h, x, y);
+    let new = unsafe { (CUR_UNDER_X, CUR_UNDER_Y, CUR_UW as u32, CUR_UH as u32) };
+    [old, new]
 }
 
 // ==================== 输入 ====================
