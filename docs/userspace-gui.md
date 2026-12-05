@@ -142,31 +142,40 @@ owner 在搬运结束后补做一次呈现（`[present] 补呈现完成`）。
 验证：`build/diag_cursor.py` 连跑 3 次，六个连拍点 (100,400) 恒为
 `0xf5f7fa`；18 应用全量回归 + 截图 PASS。
 
-## 亮度：烘焙在内容里，还是 flip 时施加
+## 亮度：唯一施加点在合成器
 
-`flip()` 在 `BRIGHTNESS < 100` 时要对整屏做一遍逐像素亮度 LUT（518400 px
-× 3 次查表 ≈ 100–140ms，TCG 下是同尺寸 memcpy 的 20–50 倍）。转场各帧都
-要吃这一笔，启动转场因此长达 1.4–1.9s。
+（早期版本曾把亮度烘焙进各客户端的内容里，见 `docs/perf-baseline.md` 8.5/8.6
+的排查记录。那段已全部删除，**任何客户端代码都不该再出现亮度乘法**。）
 
-现在的分工是「**谁生成内容，谁决定它是否已含亮度**」：
+规则只有一句：**`canvas` 存原始像素，`back` / `front` 存已烘焙亮度域。**
 
-- 转场（启动 / 返回）在合成源上烘焙一次：`FRAME_BUF`（桌面快照 / 应用末帧）、
-  `DESK_BUF`（返回用桌面）、`LAUNCH_TILE`（112×112 图标）都预先乘上 `level`，
-  白闪终点也随之改成 `255×level/100`；
-- `render_frame()` 每次整屏合成后把该亮度写进 `BACK_LVL`（`u32::MAX` = 未烘焙），
-  `flip()` 据此直接 memcpy；
-- 其余绘制（桌面、锁屏、按压、打断飞行、局部状态栏）一律声明未烘焙，仍走 LUT。
+- `canvas` 是 `/dev/fb0` mmap 的目标，所有应用（含 launcher）都直接画在这里；
+  它永远是原始像素，不带亮度。
+- 亮度只在 `canvas → back` 的拷贝里施加**一次**（`kunxcore/src/compositor.rs`
+  的 `copy_rect_pixels`，`level >= 100` 走整行 memcpy，否则查 256 项 LUT，
+  大矩形走 8px 水平降采样）。
+- `back → front` 是纯搬运（`copy_rect_raw`）。`front` 已含亮度，再查一次表就
+  是 ×level²。
 
-**这个标记必须跟着内容走，不能跟着 `MOTION.phase` 走**：转场结束的那一帧
-phase 已经回 `Idle`，而 `BACK_BUF` 里还是已烘焙的转场末帧 —— 按 phase 判断
-会让整个桌面再乘一次亮度（实测永久暗 15%，直到下一次桌面重绘才恢复）。
-同理，打断返回转场时快照源已含亮度，连续启动只能再施加**压暗**（165/255），
-不能再乘亮度。
+控制接口：`ioctl(FB_FD, FBIO_SET_BRIGHTNESS = 0x4606, &u32)`，值 0..=100；
+`FBIO_GET_BRIGHTNESS = 0x4607` 从返回值读。launcher 的 `sync_brightness()`
+把「用户偏好 × 开机渐亮 α」合成一个数，变一次发一次 —— 渐亮因此是**一串亮度
+级**，不是逐帧重绘。
 
-副作用与遗留：应用自己（`shared/app_kit.rs` 的 `flip()`）不做亮度，桌面亮度
-只由 launcher 施加 —— 因此「占位页（烘焙）→ 应用首帧（未烘焙）」之间有 15%
-的亮度跳变。正解是把亮度挪到合成的最后一环（合成器或面板 gamma），而不是
-每个客户端各自乘一遍。
+这样做的三个理由：
+
+1. 客户端不需要知道自己是不是「已烘焙」。原先那套 `BACK_LVL` /
+   `DESK_BAKED_LVL` / `bake_level_for` 的标记必须跟着内容走而不能跟着
+   `MOTION.phase` 走，判错一次整个桌面就永久暗 15%；
+2. 应用前台期间的画面也受亮度调节（客户端 flip 只是 memcpy），占位页到应用
+   首帧之间不再有 15% 的亮度跳变；
+3. 真机 DSI 有面板 gamma 时，这一层可以整体下沉到 gamma 表，合成器改直通。
+
+**改亮度必须走代际**：`set_brightness` 只 `BAKE_GEN += 1` + `invalidate_all()`
+是不够的 —— IRQ 侧 `composite()` 会抢先消费整屏脏区，应用 present 时脏区已空，
+屏幕上只有一小块变暗。`fb_present_once` 用 `rebuild_all = BACK_GEN != BAKE_GEN`
+强制整屏 canvas→back，`present()` 在代际不一致时把全屏当唯一脏区送扫描输出。
+两个地方都要改，少一个就是「亮度调了但没反应」。
 
 ## 仍然存在的欠债（下一步）
 
