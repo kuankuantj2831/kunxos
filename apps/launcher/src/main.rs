@@ -49,13 +49,15 @@ static mut FLIP_IOCTL_US: u64 = 0;
 static mut TR_COPY_SUM: u64 = 0;
 static mut TR_IOCTL_SUM: u64 = 0;
 static mut TR_PREV_START: u64 = 0;
-// 亮度 LUT 扫描（lvl<100 时的逐像素路径）单帧耗时，用来盯住这条慢路径。
-static mut TR_LUT_SUM: u64 = 0;
-static mut TR_LUT_N: u32 = 0;
-/// LUT 扫描发生时的运动阶段位掩码（bit = MOTION.phase as u32）：bit3=Launch
-/// bit1=PressIn bit2=PressOut bit0=Idle（占位页/桌面帧）。用来分清「转场里
-/// 还有 LUT」还是「LUT 只剩按压帧/占位页帧」。
-static mut TR_LUT_MASK: u32 = 0;
+/// 本段 [perf] 转场帧统计的类型：1 启动 / 2 返回 / 3 翻页（桌面整屏动画）。
+///
+/// 翻页不在 `MOTION.phase` 状态机里（它走 PAGE_ANIM 自己的弹簧），
+/// 旧打点因此完全看不见翻页帧 —— 而正是这一类「桌面整屏动画」在亮度
+/// <100 时要整屏扫描亮度表，是 6~9fps 的现场。
+static mut TR_KIND: u32 = 0;
+// 亮度扫描已整体搬到内核合成器（`canvas→back` 时施加），launcher 侧不再有
+// 这条慢路径，`[perf] LUT扫描` 打点随之移除；内核侧要看亮度开销就读
+// `compositor::last_stage_us()` 的阶段 1/2 分解。
 
 /// 启动计时：`k_main` 入口记起点，首帧上屏时打印 `[boot] first_frame <ms>ms`。
 ///
@@ -169,6 +171,10 @@ const FBIO_FADE_SPLASH: usize = 0x4601;
 
 /// FBIO_PRESENT：提交变更矩形并请求页翻转（应用直绘 → 内核脏区域合成器）。
 const FBIO_PRESENT: usize = 0x4603;
+
+/// FBIO_SET_BRIGHTNESS：把屏幕亮度（u32，0..=100）交给内核合成器统一施加。
+/// 应用只画原始像素，亮度是合成器持有的单一真值（见 compositor 亮度段）。
+const FBIO_SET_BRIGHTNESS: usize = 0x4606;
 
 /// 单帧脏矩形上限（与内核 MAX_DIRTY 一致；超限退化为整屏）。
 const MAX_DIRTY: usize = 32;
@@ -1194,21 +1200,13 @@ static mut WGT_MASK: u32 = 0x1F;
 static mut LANG_ZH: bool = true;
 static mut WIFI_ENABLED: bool = true;
 static mut BRIGHTNESS: u32 = 100;
-/// 亮度查找表：`LUT[v] = v * level / 100`。亮度变化时重建，避免 flip()
-/// 每帧对每像素做 3 次乘除（默认亮度 85 时这是每帧隐藏的大开销）。
-static mut BRIGHTNESS_LUT: [u32; 256] = [0; 256];
-/// 已生成 LUT 的亮度级别（u32::MAX = 尚未生成，首次 flip 时自动重建）。
-static mut BRIGHTNESS_LUT_LEVEL: u32 = u32::MAX;
-/// `BACK_BUF` 当前内容已烘焙进的屏幕亮度（u32::MAX = 未烘焙，flip 需施加 LUT）。
+/// 已经同步给合成器的亮度级别（`u32::MAX` = 尚未同步过）。
 ///
-/// 由 `render_frame()` 每次整屏合成后声明：启动/返回转场写各自的烘焙亮度，
-/// 其余绘制（桌面、锁屏、按压、飞行、局部重绘）写 MAX。flip 据此决定
-/// 「直接 memcpy」还是「逐像素亮度 LUT」。
-///
-/// 必须跟着内容走而不是跟着 `MOTION.phase` 走：转场结束那一帧 phase 已回
-/// Idle，但 BACK_BUF 里还是已烘焙的转场末帧 —— 按 phase 判断会让整个桌面
-/// 再乘一次亮度（实测永久暗 15%，直到下一次桌面重绘）。
-static mut BACK_LVL: u32 = u32::MAX;
+/// **亮度不再由客户端施加**：屏幕亮度是内核合成器的单一真值，launcher 只负责
+/// 把「用户亮度 × 渐亮 α」推给 `FBIO_SET_BRIGHTNESS`，像素始终按原始亮度绘制。
+/// 这样占位页、应用首帧与桌面走同一条施加通道，不会再有「谁烘了谁没烘」的
+/// 15% 跳变；`flip()` 也就不再需要逐像素 LUT（旧实现整屏 118~141ms/帧）。
+static mut BRIGHTNESS_SENT: u32 = u32::MAX;
 static mut SHADE_OPEN: bool = false;
 static mut EDIT_MODE: bool = false;
 static mut EDIT_APP: usize = usize::MAX;
@@ -1921,11 +1919,8 @@ fn lock_advance(now: u64) -> bool {
                     LOCKED = false;
                     LOCK_PHASE = LockPhase::None;
                     LOCK_LAYER_OFF = 0.0;
-                    // 解锁渐亮余量转回 flip 施加（桌面已完整可见，烘焙使命
-                    // 完成；两模式 α 连续，交接帧亮度无跳变）。
-                    if boot_fade_active() {
-                        BOOT_FADE_BAKE = false;
-                    }
+                    // 渐亮（B8）始终由合成器的屏幕亮度施加，解锁完成不需要
+                    // 任何模式交接 —— 旧实现这里要做 flip施加↔烘焙 的切换。
                     NEEDS_REDRAW = true;
                     return false;
                 }
@@ -2121,7 +2116,7 @@ fn unlock_success() {
         // 完成后由 lock_advance 释放 LOCKED（转场期间输入已被屏蔽）。
         // 解锁渐亮（B8）：上滑露出的桌面从 0→全亮烘焙点亮（锁屏层保持原
         // 亮度，无整屏突暗）；转场结束切回 flip 施加余量。
-        boot_fade_start(true);
+        boot_fade_start();
         LOCK_FROM = LOCK_LAYER_OFF;
         LOCK_DRAG = false;
         LOCK_PHASE = LockPhase::Unlocking;
@@ -2649,26 +2644,24 @@ static mut BOOT_BUILT: usize = 0;
 // ==================== 开机/解锁亮度渐亮（B8，ColorOS 点屏手感） ====================
 //
 // 桌面首帧出现时 0→全亮 alpha 渐亮（ColorOSStandard：快点亮 + 长尾收满）。
-// 两种施加方式（避免解锁瞬间整屏突暗）：
-//   - flip 施加（BOOT_FADE_BAKE=false，开机路径）：flip 按有效亮度走既有
-//     LUT 通道，BACK_BUF 始终保持全亮内容 —— 渐亮期只重组合上屏（一次 LUT
-//     扫描，与亮度<100 的常规路径同开销级别），不重渲染、无逐像素乘法；
-//   - BACK_BUF 烘焙（BOOT_FADE_BAKE=true，解锁路径）：锁屏层上滑露出桌面
-//     的转场期，渐亮只烘焙进桌面部分（随后绘制的锁屏层保持原亮度），
-//     转场结束（LOCKED=false）切回 flip 施放余量 —— 两模式交接处 α 连续。
+//
+// 渐亮现在是**屏幕亮度的一次变化序列**，不是内容烘焙：每帧把
+// `BRIGHTNESS × α` 推给合成器（`FBIO_SET_BRIGHTNESS`），由它整屏重烘焙。
+// 旧实现有两条路（flip 施加 / 烘焙进 BACK_BUF）是为了让「解锁上滑露出的
+// 桌面单独从暗到亮、锁屏层保持原亮度」—— 那是把屏幕亮度当成了图层属性，
+// 与「亮度是全局的」相矛盾，也正是「占位页烘了、应用首帧没烘」跳变的同源
+// 问题。统一交给合成器后整屏（含锁屏层、含任何前台应用）一起从暗到亮，
+// 语义与真实背光一致。
 
 /// 渐亮起始时刻（0 = 未激活；读即推进，播完自动清 0）。
 static mut BOOT_FADE_T0: u64 = 0;
-/// 是否为 BACK_BUF 烘焙模式（解锁转场期）。
-static mut BOOT_FADE_BAKE: bool = false;
 /// 渐亮总时长（约 400~600ms 区间取 520ms）。
 const BOOT_FADE_US: u64 = 520_000;
 
-/// 启动一次渐亮（开机 flip 施加 / 解锁烘焙，重新触发则重置计时）。
-fn boot_fade_start(bake: bool) {
+/// 启动一次渐亮（重新触发则重置计时）。
+fn boot_fade_start() {
     unsafe {
         BOOT_FADE_T0 = mono_us();
-        BOOT_FADE_BAKE = bake;
     }
 }
 
@@ -2688,66 +2681,47 @@ fn boot_fade_alpha(now: u64) -> f32 {
         // 视为渐亮已完成，绝不返回 0 把整屏压成永久黑屏。
         if now <= t0 {
             BOOT_FADE_T0 = 0;
-            BOOT_FADE_BAKE = false;
             return 1.0;
         }
         let p = motion::progress(t0, BOOT_FADE_US, now);
         if p >= 1.0 {
             BOOT_FADE_T0 = 0;
-            BOOT_FADE_BAKE = false;
             return 1.0;
         }
         motion::Easing::ColorOSStandard.eval(p)
     }
 }
 
-/// flip 的有效亮度级别（0..=100）：仅 flip 施加模式参与渐亮；烘焙模式的
-/// 渐亮已写进 BACK_BUF，flip 再降会双重压暗，故返回用户亮度原值。
-fn boot_fade_flip_level(_now: u64) -> u32 {
+/// 当前有效屏幕亮度（0..=100，含开机/解锁渐亮 α）。
+fn boot_fade_level() -> u32 {
     unsafe {
-        if BOOT_FADE_T0 == 0 || BOOT_FADE_BAKE {
+        if BOOT_FADE_T0 == 0 {
             return BRIGHTNESS;
         }
         let lvl = (BRIGHTNESS as f32 * boot_fade_alpha(mono_us()) + 0.5) as u32;
-        if lvl > BRIGHTNESS {
-            BRIGHTNESS
-        } else {
-            lvl
-        }
+        lvl.min(BRIGHTNESS)
     }
 }
 
-/// 当前 flip 本应施加的有效亮度（含开机/解锁渐亮 α）。
+/// 把有效亮度推给合成器（唯一施加点）。级别没变时是一次整数比较，零成本。
 ///
-/// 转场烘焙用同一个入口取值，保证「烘焙进缓存的亮度」与「flip 本该施加的
-/// 亮度」是同一个数——否则关掉 flip 的亮度 LUT 后画面会偏亮/偏暗。
-fn current_flip_level() -> u32 {
-    boot_fade_flip_level(mono_us())
-}
-
-/// 解锁转场期把渐亮烘焙进 BACK_BUF（只压暗桌面，随后绘制的锁屏层不受影响）：
-/// 256 项 LUT 帧级重建 + 一遍过查表（无逐像素乘除），上滑露出的桌面从暗到亮
-/// 点起；已达全亮（α=1）时零开销直通。
-fn boot_fade_bake_back_buf() {
+/// `set_brightness` 内部会让整屏失效，所以本函数必须在 `flip()` 之前调用 ——
+/// 随后的 present 会把 canvas 整屏重烘焙上屏，渐亮因此每帧只多一遍
+/// canvas→back 拷贝（旧路径同样要在 flip 里整屏扫 LUT）。
+fn sync_brightness() {
     unsafe {
-        if BOOT_FADE_T0 == 0 || !BOOT_FADE_BAKE {
+        let lvl = boot_fade_level();
+        if lvl == BRIGHTNESS_SENT {
             return;
         }
-        let lvl = (BRIGHTNESS as f32 * boot_fade_alpha(mono_us()) + 0.5) as u32;
-        if lvl >= BRIGHTNESS || BRIGHTNESS == 0 {
-            return;
-        }
-        let mut lut = [0u32; 256];
-        for v in 0..256usize {
-            lut[v] = v as u32 * lvl / 100;
-        }
-        for i in 0..display_w() * display_h() {
-            let p = BACK_BUF[i];
-            let r = lut[((p >> 16) & 0xFF) as usize];
-            let g = lut[((p >> 8) & 0xFF) as usize];
-            let b = lut[(p & 0xFF) as usize];
-            BACK_BUF[i] = (r << 16) | (g << 8) | b;
-        }
+        BRIGHTNESS_SENT = lvl;
+        let mut buf = lvl.to_le_bytes();
+        syscall3(
+            SYS_IOCTL,
+            FB_FD as usize,
+            FBIO_SET_BRIGHTNESS,
+            buf.as_mut_ptr() as usize,
+        );
     }
 }
 
@@ -2824,29 +2798,14 @@ fn current_pixel(x: i32, y: i32) -> u32 {
     }
 }
 
-/// 把 back buffer 一次性拷贝到显存。
-///
-/// 重建亮度 LUT（有效亮度级别变化时调用；首次 flip 自动触发）。
-/// `level` 为 0..=100 的百分比 —— 用户亮度，或开机/解锁渐亮期的
-/// `用户亮度 × α`（B8），与 LUT 语义一致。
-fn rebuild_brightness_lut(level: u32) {
-    unsafe {
-        for v in 0..256usize {
-            BRIGHTNESS_LUT[v] = v as u32 * level / 100;
-        }
-        BRIGHTNESS_LUT_LEVEL = level;
-    }
-}
-
 /// 把 back buffer 的变更矩形拷贝到显存并提交呈现（脏区域直绘路径）。
 ///
 /// 未显式调用 `mark_dirty` 时退化为整屏拷贝 + 整屏脏区（与旧行为一致）；
 /// 调用过则只拷贝/提交已标记的矩形 —— 时钟/光标/通知等局部更新从 2MB
 /// 整屏 memcpy 降到矩形级拷贝。
-/// 亮度 < 100（含开机/解锁渐亮期 B8 的有效亮度）时经 LUT 查表缩放
-/// （级别改变时重建，避免每帧每像素乘除）。**这条路径很贵**：TCG 下整屏
-/// 518400 像素 × 3 次查表 ≈ 110~140ms/帧，是同尺寸 memcpy 的 20~50 倍
-/// （见 `[perf] LUT扫描`）。启动转场在 lvl=85 时 8 帧 × ~190ms 就是这么来的。
+///
+/// **本函数不做任何亮度处理**：亮度是内核合成器的单一真值，施加发生在
+/// canvas→back 的拷贝里（见 `kunxcore::compositor` 亮度段）。
 /// 显存是否归 launcher 所有。
 ///
 /// 应用进前台（启动转场完成 / 恢复完成）后 `/dev/fb0` 归应用独占：launcher
@@ -2874,24 +2833,11 @@ fn flip() {
         if !launcher_owns_fb() {
             return;
         }
-        // 有效亮度 = 用户亮度 × 渐亮 α（flip 施加模式）；非渐亮期恒等于
-        // BRIGHTNESS，与既有行为一致。
-        //
-        // 启动/返回转场期间 `BACK_BUF` 由**已烘焙亮度**的合成源整屏生成
-        // （启动：FRAME_BUF + 瓦片；返回：DESK_BUF + 应用末帧），内容就是
-        // 最终像素 —— `render_frame` 会把该亮度写进 `BACK_LVL`，这里据此
-        // 跳过逐像素亮度 LUT，整屏直接 memcpy。TCG 下这条 LUT 路径是
-        // 100~140ms/帧（518400 px × 3 次查表），memcpy 只有 5ms，正是转场
-        // 从 1.4~1.9s 掉到 0.4~0.5s 的关键（docs/perf-baseline.md 8.5）。
-        let baked_lvl = BACK_LVL;
-        let baked = baked_lvl != u32::MAX;
-        let lvl = if baked { baked_lvl } else { current_flip_level() };
-        if !baked && BRIGHTNESS_LUT_LEVEL != lvl {
-            rebuild_brightness_lut(lvl);
-        }
-        // 内容已是最终像素（亮度已烘焙，或亮度本来就是 100%）= 不需要逐像素
-        // 调制，所有拷贝路径退化为纯 memcpy。
-        let skip_lut = baked || lvl >= 100;
+        // 亮度是内核合成器的单一真值：这里只把「用户亮度 × 渐亮 α」推过去。
+        // 所有像素一律按**原始亮度**写 canvas，由合成器在 canvas→back 时统一
+        // 施加 —— 于是下面每条拷贝路径都是纯 memcpy，没有逐像素调制（旧实现在
+        // 亮度 <100 时整屏 518400 px × 3 次查表 ≈ 118~141ms/帧）。
+        sync_brightness();
         if DIRTY_COUNT == 0 && !DIRTY_FULL {
             DIRTY_FULL = true;
         }
@@ -2906,38 +2852,16 @@ fn flip() {
         let tr_c0 = now_us();
         if DIRTY_FULL {
             if FB_W == display_w() && FB_H == display_h() && FB_STRIDE_PX == display_w() {
-                if skip_lut {
-                    core::ptr::copy_nonoverlapping(BACK_BUF.as_ptr(), FB, display_w() * display_h());
-                } else {
-                    // [诊断] 只计 LUT 扫描本身，与 flip 的其余部分分开。
-                    let tl0 = now_us();
-                    let npx = display_w() * display_h();
-                    for i in 0..npx {
-                        let p = BACK_BUF[i];
-                        let r = BRIGHTNESS_LUT[((p >> 16) & 0xFF) as usize];
-                        let g = BRIGHTNESS_LUT[((p >> 8) & 0xFF) as usize];
-                        let b = BRIGHTNESS_LUT[(p & 0xFF) as usize];
-                        *FB.add(i) = (r << 16) | (g << 8) | b;
-                    }
-                    TR_LUT_SUM = TR_LUT_SUM.saturating_add(now_us().saturating_sub(tl0));
-                    TR_LUT_N += 1;
-                    TR_LUT_MASK |= 1u32 << (MOTION.phase as u32);
-                }
+                core::ptr::copy_nonoverlapping(BACK_BUF.as_ptr(), FB, display_w() * display_h());
             } else {
                 let w = FB_W.min(display_w());
                 let h = FB_H.min(display_h());
                 for y in 0..h {
-                    for x in 0..w {
-                        let p = BACK_BUF[y * display_w() + x];
-                        *FB.add(y * FB_STRIDE_PX + x) = if skip_lut {
-                            p
-                        } else {
-                            let r = BRIGHTNESS_LUT[((p >> 16) & 0xFF) as usize];
-                            let g = BRIGHTNESS_LUT[((p >> 8) & 0xFF) as usize];
-                            let b = BRIGHTNESS_LUT[(p & 0xFF) as usize];
-                            (r << 16) | (g << 8) | b
-                        };
-                    }
+                    core::ptr::copy_nonoverlapping(
+                        BACK_BUF.as_ptr().add(y * display_w()),
+                        FB.add(y * FB_STRIDE_PX),
+                        w,
+                    );
                 }
             }
         } else {
@@ -2955,29 +2879,12 @@ fn flip() {
                     continue;
                 }
                 let rw = (x1 - x0) as usize;
-                if skip_lut {
-                    for y in y0..y1 {
-                        core::ptr::copy_nonoverlapping(
-                            BACK_BUF.as_ptr().add(y as usize * display_w() + x0 as usize),
-                            FB.add(y as usize * FB_STRIDE_PX + x0 as usize),
-                            rw,
-                        );
-                    }
-                } else {
-                    let tl0 = now_us();
-                    for y in y0..y1 {
-                        for x in 0..rw {
-                            let p = BACK_BUF[y as usize * display_w() + (x0 as usize + x)];
-                            let r = BRIGHTNESS_LUT[((p >> 16) & 0xFF) as usize];
-                            let g = BRIGHTNESS_LUT[((p >> 8) & 0xFF) as usize];
-                            let b = BRIGHTNESS_LUT[(p & 0xFF) as usize];
-                            *FB.add(y as usize * FB_STRIDE_PX + x0 as usize + x) =
-                                (r << 16) | (g << 8) | b;
-                        }
-                    }
-                    TR_LUT_SUM = TR_LUT_SUM.saturating_add(now_us().saturating_sub(tl0));
-                    TR_LUT_N += 1;
-                    TR_LUT_MASK |= 1u32 << (MOTION.phase as u32);
+                for y in y0..y1 {
+                    core::ptr::copy_nonoverlapping(
+                        BACK_BUF.as_ptr().add(y as usize * display_w() + x0 as usize),
+                        FB.add(y as usize * FB_STRIDE_PX + x0 as usize),
+                        rw,
+                    );
                 }
             }
         }
@@ -3842,9 +3749,21 @@ fn blit_icon_split(idx: usize, x: i32, y: i32, split: i32, fade: u32) {
 fn draw_app_icon(app: &App, x: i32, y: i32, size: i32) {
     if size == ICON_SIZE && !unsafe { TILE_MODE } && !unsafe { FOLDER_TILE_ACTIVE } {
         let idx = app_index_of(app);
-        if idx < APPS.len() && unsafe { ICON_CACHE_READY[idx] } {
-            blit_icon(idx, x, y);
-            return;
+        if idx < APPS.len() {
+            unsafe {
+                // 缓存只给「启动时可见的那一页」建过（build_icon_cache_entry
+                // 由 BOOT 分批驱动）。翻页/最近任务会画到别的页，未命中时
+                // 旧实现直接落到矢量绘制 + 逐行 draw_line，实测 **7ms/个**，
+                // 12 个图标就是 84ms —— 桌面整屏动画 6~9fps 的主因。
+                // 这里补建缓存（一次 <1ms），此后走 blit_icon 的整段拷贝。
+                if !ICON_CACHE_READY[idx] {
+                    build_icon_cache_entry(idx);
+                }
+                if ICON_CACHE_READY[idx] {
+                    blit_icon(idx, x, y);
+                    return;
+                }
+            }
         }
     }
     if draw_icon_asset(app, x, y, size) {
@@ -7137,8 +7056,6 @@ fn handle_lock_input(g: Gesture) -> bool {
 
 fn render_frame() {
     unsafe {
-        // 声明「接下来画的 BACK_BUF 内容不含亮度」；转场分支合成完再改写。
-        BACK_LVL = u32::MAX;
         // 锁屏态：静态锁定整屏渲染锁屏；跟手/解锁/锁定转场期间先画桌面，
         // 再把锁屏整层按 LOCK_LAYER_OFF 平移（滑出露出桌面 / 滑入覆盖）。
         if LOCKED {
@@ -7146,9 +7063,6 @@ fn render_frame() {
                 render_lock_screen();
             } else {
                 draw_desktop_full();
-                // 解锁渐亮（B8）：桌面条带按当前 α 压暗烘焙，随后绘制的锁屏
-                // 层保持原亮度 —— 上滑露出的桌面从暗到亮点起，flip 不再二次压暗。
-                boot_fade_bake_back_buf();
                 draw_lock_layer(LOCK_LAYER_OFF as i32);
             }
             return;
@@ -7163,8 +7077,6 @@ fn render_frame() {
                     MOTION.cur_fade,
                     MOTION.cur_stretch,
                 );
-                // launch_blit 从已烘焙亮度的快照 + 瓦片合成，输出即最终像素。
-                BACK_LVL = app_launch::bake_level_for(Phase::Launch);
             }
             Phase::Return => {
                 if app_launch::desk_prerendered() {
@@ -7175,7 +7087,6 @@ fn render_frame() {
                         MOTION.cx,
                         MOTION.cy,
                     );
-                    BACK_LVL = app_launch::bake_level_for(Phase::Return);
                 } else {
                     zoom_blit(MOTION.cur_scale, MOTION.cx, MOTION.cy, MOTION.cur_fade);
                 }
@@ -7312,7 +7223,9 @@ fn draw_desktop_full() {
 }
 
 /// 鼠标指针：把 tubiao/shubiao.png 贴图 alpha 混合写显存 FB（不经
-/// BACK_BUF/flip），颜色先过亮度 LUT 与整屏亮度匹配。
+/// BACK_BUF/flip）。**不再预压亮度**：光标是画进 canvas 的原始像素，和屏幕上
+/// 其它内容一样由合成器在 canvas→back 时统一烘焙 —— 客户端自己再乘一遍就是
+/// 双重压暗（旧实现正是靠这颗 `apply_lut` 手工对齐，见 docs/userspace-gui.md）。
 fn draw_cursor_fb() {
     unsafe {
         if cursor_sprite::host_cursor() { return; }
@@ -7323,7 +7236,7 @@ fn draw_cursor_fb() {
             FB_H as i32,
             CURSOR_X,
             CURSOR_Y,
-            Some(apply_lut),
+            None,
         );
         CURSOR_DRAWN = true;
     }
@@ -7445,16 +7358,13 @@ fn move_cursor_fb() {
     }
 }
 
-/// 整屏重绘后把光标以 overlay 画回画布并立即提交（小脏区 present）。
 /// 状态栏局部快速重绘（分钟变化路径）：只重绘顶部 STATUS_H 行并标记脏矩形。
 ///
 /// 与整屏 render_frame() 的分支差别：不重画背景波形 / 网格 / Dock / 毛玻璃
 /// 面板，不整屏 flip —— flip 只拷贝 (0,0,W,STATUS_H) 矩形，节省每帧 2MB
-/// 整屏拷贝 + 逐像素亮度 LUT。光标若在顶部区域内，重绘后由
-/// draw_cursor_overlay() 重新叠画，避免脏区覆盖吃掉光标。
+/// 整屏拷贝。光标若在顶部区域内，重绘后由 draw_cursor_overlay() 重新叠画，
+/// 避免脏区覆盖吃掉光标。
 fn redraw_status_bar_fast() {
-    // 局部分支画的是未烘焙像素（时间文本），flip 必须对这块施加亮度 LUT。
-    unsafe { BACK_LVL = u32::MAX };
     unsafe {
         draw_status_bar();
         mark_dirty(0, 0, display_w() as u32, STATUS_H as u32);
@@ -7529,19 +7439,6 @@ fn draw_cursor_overlay() {
             cursor_sprite::CUR_UH as u32,
         );
         fb_submit_present();
-    }
-}
-
-/// 亮度 LUT（与 flip() 的 LUT 路径一致），用于 overlay 光标颜色与整屏亮度匹配。
-fn apply_lut(c: u32) -> u32 {
-    unsafe {
-        if BRIGHTNESS >= 100 {
-            return c;
-        }
-        let r = BRIGHTNESS_LUT[((c >> 16) & 0xFF) as usize];
-        let g = BRIGHTNESS_LUT[((c >> 8) & 0xFF) as usize];
-        let b = BRIGHTNESS_LUT[(c & 0xFF) as usize];
-        (r << 16) | (g << 8) | b
     }
 }
 
@@ -8901,7 +8798,7 @@ fn boot_begin() {
     // 无逐帧 flip 驱动，渐亮 α 永远停在 ≈0 → 整屏黑（GUI 冒烟实拍确认）。
     // 锁屏亮度语义由锁屏自身渲染承担。
     if !unsafe { LOCKED } {
-        boot_fade_start(false);
+        boot_fade_start();
     }
     render_frame();
     flip();
@@ -9410,7 +9307,13 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             flip();
             let tr_t2 = now_us();
             unsafe {
-                if MOTION.phase == Phase::Launch || MOTION.phase == Phase::Return {
+                // 翻页与转场同样是「整屏重绘 + 整屏上屏」，一并分解
+                // （否则翻页帧的 render/flip 恒为 0，看不出瓶颈在哪一段）。
+                if MOTION.phase == Phase::Launch
+                    || MOTION.phase == Phase::Return
+                    || PAGE_ANIM
+                    || PAGE_DRAG
+                {
                     TR_RENDER_SUM += tr_t1.saturating_sub(tr_t0);
                     TR_FLIP_SUM += tr_t2.saturating_sub(tr_t1);
                     TR_COPY_SUM += FLIP_COPY_US;
@@ -9435,11 +9338,10 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             unsafe {
                 CURSOR_DIRTY = false;
             }
-        } else if boot_fade_active() && unsafe { !BOOT_FADE_BAKE } {
-            // 3.1 开机/解锁渐亮余量（B8，flip 施加模式）：BACK_BUF 内容未变，
-            //     只按新的有效亮度重组合上屏（一次 LUT 扫描，不重渲染），
-            //     光标 overlay 随之补画 —— 渐亮期每帧开销与亮度<100 常规
-            //     路径同级，远低于整屏 render_frame。
+        } else if boot_fade_active() {
+            // 3.1 开机/解锁渐亮（B8）：BACK_BUF 内容未变，只把新的有效亮度
+            //     推给合成器（`sync_brightness` → 整屏重烘焙）再上屏 ——
+            //     渐亮期开销 = 一次 canvas→back 整屏拷贝，不重渲染。
             flip();
             draw_cursor_overlay();
         } else if unsafe { STATUS_DIRTY } {
@@ -9452,7 +9354,16 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         let elapsed = now_us().saturating_sub(frame_start);
         // [诊断] 启动转场逐帧统计：工作/周期/两段耗时，转场结束时汇总一行。
         unsafe {
-            if MOTION.phase == Phase::Launch || MOTION.phase == Phase::Return {
+            // 翻页（PAGE_ANIM/PAGE_DRAG）与启动/返回一样是整屏动画帧，
+            // 一并计入；它是亮度 <100 时最容易掉到个位数帧的路径。
+            if MOTION.phase == Phase::Launch
+                || MOTION.phase == Phase::Return
+                || PAGE_ANIM
+                || PAGE_DRAG
+            {
+                if TR_FRAMES == 0 {
+                    TR_KIND = if PAGE_ANIM || PAGE_DRAG { 3 } else { app_launch::trans_kind() };
+                }
                 if TR_FRAMES > 0 {
                     let period = frame_start.saturating_sub(TR_PREV_START);
                     TR_PERIOD_SUM += period;
@@ -9469,7 +9380,7 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
             } else if TR_FRAMES > 0 {
                 let n = TR_FRAMES as u64;
                 print("[perf] 转场帧 kind=");
-                print_dec(app_launch::trans_kind());
+                print_dec(TR_KIND);
                 print(" n=");
                 print_dec(TR_FRAMES);
                 print(" 工作avg=");
@@ -9489,15 +9400,6 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                 print("ms present=");
                 print_dec((TR_IOCTL_SUM / n / 1000) as u32);
                 print("ms）\n");
-                if TR_LUT_N > 0 {
-                    print("[perf] LUT扫描 单帧=");
-                    print_dec((TR_LUT_SUM / TR_LUT_N as u64 / 1000) as u32);
-                    print("ms（");
-                    print_dec(TR_LUT_N);
-                    print(" 帧 phase掩码=");
-                    print_dec(TR_LUT_MASK);
-                    print("）\n");
-                }
                 TR_FRAMES = 0;
                 TR_WORK_SUM = 0;
                 TR_WORK_MAX = 0;
@@ -9506,9 +9408,6 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
                 TR_RENDER_SUM = 0;
                 TR_COPY_SUM = 0;
                 TR_IOCTL_SUM = 0;
-                TR_LUT_SUM = 0;
-                TR_LUT_N = 0;
-                TR_LUT_MASK = 0;
                 TR_FLIP_SUM = 0;
                 TR_PREV_START = 0;
             }

@@ -303,11 +303,6 @@ pub fn desk_bake_for_return() {
         let t0 = now_us();
         draw_desktop_full();
         DESK_BUF.copy_from_slice(&BACK_BUF);
-        // 亮度一并烘焙：返回转场各帧只做合成 + memcpy，flip 不再扫 LUT
-        // （3 帧 × 100ms → 3 × 15ms）。这里在应用前台空闲期，成本无感。
-        let level = super::current_flip_level();
-        bake_buf(&mut DESK_BUF[..], level);
-        DESK_BAKED_LVL = level;
         DESK_PRERENDERED = true;
         print("[motion] 返回桌面预烘焙 ");
         print_dec(((now_us() - t0) / 1000) as u32);
@@ -330,47 +325,26 @@ pub fn frame_buf_mut() -> *mut u32 {
 /// Work starts at native pixels; only sustained overload enables 2/4px sampling.
 fn zoom_block() -> usize { unsafe { super::ANIMATION_QUALITY.block() } }
 
-/// 快照压暗乘数 LUT：blend(c, 黑, 90) = c×165/255，**再乘屏幕亮度 level**。
+/// 快照压暗乘数 LUT：blend(c, 黑, 90) = c×165/255。
 ///
-/// 两个系数合并进同一张 256 项表，转场开始时对快照做一次扫描，输出的
-/// FRAME_BUF 就是「压暗 + 亮度」后的**最终像素**——随后 `launch_blit`
-/// 只做拷贝，`flip()` 也只做 memcpy。这条合并是启动转场从 1.4~1.7s 掉到
-/// 0.3~0.5s 的关键：TCG 下逐像素亮度 LUT 是 100~140ms/帧，而同尺寸 memcpy
-/// 只有 5ms（见 docs/perf-baseline.md 8.5）。
+/// 这是**视觉上的压暗**（启动时背景退到 55% 亮度以突出放大中的图标），
+/// 与「屏幕亮度」是两件事：屏幕亮度由内核合成器统一施加，客户端一律
+/// 画原始像素。转场开始时对快照做一次扫描，输出的 FRAME_BUF 就是压暗后的
+/// 像素 —— 随后 `launch_blit` 只做拷贝。
 static mut DARK_LUT: [u32; 256] = [0; 256];
-/// 已建表的 level（u32::MAX = 尚未建表）。
-static mut DARK_LUT_LVL: u32 = u32::MAX;
+/// 是否已建表（0 = 未建，1 = 已建）。
+static mut DARK_LUT_READY: bool = false;
 
 #[inline(always)]
-fn darken_lut(level: u32) -> &'static [u32; 256] {
+fn darken_lut() -> &'static [u32; 256] {
     unsafe {
-        if DARK_LUT_LVL != level {
+        if !DARK_LUT_READY {
             for v in 0..256u32 {
-                // 165/255（压暗）× level/100（亮度），一次整数除法完成，
-                // 与原路径「先压暗、flip 再乘亮度」的两次舍入相差 <1。
-                DARK_LUT[v as usize] = v * 165 * level / (255 * 100);
+                DARK_LUT[v as usize] = v * 165 / 255;
             }
-            DARK_LUT_LVL = level;
+            DARK_LUT_READY = true;
         }
         &DARK_LUT
-    }
-}
-
-/// 纯亮度乘数 LUT（v×level/100），只用于图标瓦片——瓦片是暗背景上的一块
-/// 亮图标，不该跟着背景压暗 90%。
-static mut LVL_LUT: [u32; 256] = [0; 256];
-static mut LVL_LUT_LVL: u32 = u32::MAX;
-
-#[inline(always)]
-fn level_lut(level: u32) -> &'static [u32; 256] {
-    unsafe {
-        if LVL_LUT_LVL != level {
-            for v in 0..256u32 {
-                LVL_LUT[v as usize] = v * level / 100;
-            }
-            LVL_LUT_LVL = level;
-        }
-        &LVL_LUT
     }
 }
 
@@ -381,16 +355,15 @@ fn apply_lut(lut: &[u32; 256], c: u32) -> u32 {
         | lut[(c & 0xFF) as usize]
 }
 
-/// 就地把 FRAME_BUF 全量压暗**并烘焙屏幕亮度**（LUT，c×165/255×level/100）。
+/// 就地把 FRAME_BUF 全量压暗（LUT，c×165/255）。
 ///
-/// 压暗从「launch_blit 每帧一次全屏 LUT 扫描」改为「转场开始时一次」；
-/// 亮度也一并烘焙，把 `flip()` 的逐像素亮度扫描整个省掉（转场各帧只做
-/// memcpy）。就地修改安全 —— FRAME_BUF 的其它读者（zoom_blit 的
-/// Return/Resume 转场）在使用前都会重新快照覆盖（start_return / app_life
+/// 压暗从「launch_blit 每帧一次全屏 LUT 扫描」改为「转场开始时一次」，
+/// 转场各帧只做 memcpy。就地修改安全 —— FRAME_BUF 的其它读者（zoom_blit
+/// 的 Return/Resume 转场）在使用前都会重新快照覆盖（start_return / app_life
 /// 的 resume 快照路径）。
-pub fn darken_frame_buf(level: u32) {
+pub fn darken_frame_buf() {
     unsafe {
-        let lut = darken_lut(level);
+        let lut = darken_lut();
         for c in FRAME_BUF.iter_mut() {
             *c = apply_lut(lut, *c);
         }
@@ -399,10 +372,9 @@ pub fn darken_frame_buf(level: u32) {
 
 /// 白闪混合 LUT（每帧按 fade 重建一次，逐像素从乘除降为查表）。
 ///
-/// `white` 是白闪的终点值：默认 255（纯白）。**启动转场**传「亮度调制后的
-/// 白」`255×level/100` —— 瓦片像素在 `prepare_launch_tile` 里已经乘过
-/// level，白闪再以 255×level/100 为终点，才与旧路径「先白闪、再由 flip
-/// 整屏乘 level」逐像素等价（否则转场里瓦片会比背景亮一档）。
+/// `white` 是白闪的终点值，恒为 255（纯白）。屏幕亮度由合成器统一施加，
+/// 客户端不再需要把亮度折进白闪终点 —— 旧实现那样做是为了让「瓦片 + 背景
+/// + 白闪」在同一亮度域里与 flip 的整屏乘法逐像素等价。
 #[inline(always)]
 fn build_white_lut(f: u32, white: u32) -> [u32; 256] {
     let mut lut = [0u32; 256];
@@ -590,59 +562,21 @@ const LAUNCH_TILE_DIM: usize = 112;
 static mut LAUNCH_PAINTS: u32 = 0;
 static mut LAUNCH_TILE: [u32; LAUNCH_TILE_DIM * LAUNCH_TILE_DIM] = [0; LAUNCH_TILE_DIM * LAUNCH_TILE_DIM];
 
-/// 本次启动转场已烘焙进 FRAME_BUF / LAUNCH_TILE 的屏幕亮度（u32::MAX = 未烘焙）。
+/// 预烘焙启动瓦片：112×112 图标（1.2 万像素，一次 <1ms）。
 ///
-/// `flip()` 据此判断 BACK_BUF 里的内容是否**已是最终像素**：是则跳过逐像素
-/// 亮度 LUT，直接 memcpy（转场期间 BACK_BUF 每帧都由 `launch_blit` 整屏
-/// 合成，没有第三方写入）。只对 `Phase::Launch` 有效 —— 离开启动转场后
-/// BACK_BUF 会被桌面重绘覆盖成未烘焙内容，标记必须失效。
-static mut LAUNCH_LVL: u32 = u32::MAX;
-
-/// 本次返回转场已烘焙进 FRAME_BUF / DESK_BUF 的屏幕亮度（u32::MAX = 未烘焙）。
-static mut RETURN_LVL: u32 = u32::MAX;
-/// `DESK_BUF` 空闲期预烘焙时记录的亮度。返回时亮度与它不一致（用户在设置里
-/// 改过亮度）就必须重绘桌面再烘焙 —— 烘焙是不可逆的，无法从旧表反推。
-static mut DESK_BAKED_LVL: u32 = u32::MAX;
-
-/// 启动 / 返回转场合成源的烘焙亮度（u32::MAX = 该转场未烘焙）。
-///
-/// 由 `render_frame` 在合成完 BACK_BUF 后写进主循环的 `BACK_LVL`
-/// —— 亮度判断必须跟着**内容**走而不是跟着 phase 走：转场结束的那一帧
-/// phase 已回 Idle，BACK_BUF 里仍是（已烘焙的）转场末帧，若此时按未烘焙
-/// 处理再扫一遍 LUT，整个桌面会永久暗一档（实测 ×0.85²）。
-pub fn bake_level_for(phase: Phase) -> u32 {
+/// 只做双线性预采样，**不乘亮度**：瓦片也是画进 canvas 的原始像素，与背景
+/// 一样交给合成器在 canvas→back 时统一烘焙。旧实现这里额外乘 level 是为了
+/// 让瓦片与「已烘焙的 FRAME_BUF」同域，那正是「客户端自己烘亮度」路线的
+/// 遗留（见 docs/userspace-gui.md）。
+fn prepare_launch_tile() {
     unsafe {
-        match phase {
-            Phase::Launch => LAUNCH_LVL,
-            Phase::Return => RETURN_LVL,
-            _ => u32::MAX,
-        }
-    }
-}
-
-/// 就地把整块缓冲乘屏幕亮度（返回转场的桌面 / 应用末帧各一次）。
-fn bake_buf(buf: &mut [u32], level: u32) {
-    let lut = level_lut(level);
-    for c in buf.iter_mut() {
-        *c = apply_lut(lut, *c);
-    }
-}
-
-/// 预烘焙启动瓦片：112×112 图标（1.2 万像素，一次 <1ms）预先乘上屏幕亮度，
-/// 保证它与已烘焙的 FRAME_BUF 同处一个亮度域 —— 否则 `flip()` 跳过后瓦片
-/// 会比背景亮一档（这正是「转场亮度不一致」的坑）。
-fn prepare_launch_tile(level: u32) {
-    unsafe {
-        let lut = level_lut(level);
         for y in 0..LAUNCH_TILE_DIM {
             for x in 0..LAUNCH_TILE_DIM {
                 let c = sample_icon_bilinear_stride(
                     &ICON_TILE, ICON_SIZE as usize, ICON_SIZE as usize,
                     (x as f32 + 0.5) * ICON_SIZE as f32 / LAUNCH_TILE_DIM as f32 - 0.5,
                     (y as f32 + 0.5) * ICON_SIZE as f32 / LAUNCH_TILE_DIM as f32 - 0.5);
-                // 保留 alpha 字节（半透明边缘要与背景混合），只调制 RGB。
-                LAUNCH_TILE[y * LAUNCH_TILE_DIM + x] =
-                    (c & 0xFF00_0000) | apply_lut(lut, c & 0x00FF_FFFF);
+                LAUNCH_TILE[y * LAUNCH_TILE_DIM + x] = c;
             }
         }
     }
@@ -658,14 +592,9 @@ pub fn launch_blit(scale: u32, cx: i32, cy: i32, fade: u32, stretch: u32) {
         // 白闪 LUT 整场只建一次；激活时熔进背景拷贝与瓦片采样（单趟完成
         // 「拷贝 + 变白」，替代原先拷贝后对整屏的第二趟扫描 —— 转场后段
         // 每帧少穿行 ~2MB，TCG 慢宿主下每帧省数十毫秒）。
-        //
-        // 白闪终点取「亮度调制后的白」：瓦片像素已在 prepare_launch_tile 乘过
-        // level，终点同步降到 255×level/100，整体等价于旧路径「白闪 + flip
-        // 整屏乘 level」，而这一步完全不碰 flip。
-        let lvl = if LAUNCH_LVL == u32::MAX { 100 } else { LAUNCH_LVL };
-        let white = 255 * lvl / 100;
+        // 终点恒为纯白：屏幕亮度由合成器施加，不需要把亮度折进白闪终点。
         let wlut = if fade > 0 {
-            Some(build_white_lut(fade.min(255), white))
+            Some(build_white_lut(fade.min(255), 255))
         } else {
             None
         };
@@ -1072,27 +1001,19 @@ pub fn start_launch(app_idx: usize) {
         // 快照已定格，Return 阶段结束：退出桌面预渲染模式（新启动转场
         // 使用自己的快照路径，不受 Return 标志影响）。
         DESK_PRERENDERED = false;
-        // 屏幕亮度取「本次转场开始这一刻」的有效值（含渐亮 α），并在整个
-        // 转场期间**冻结**：烘焙出去的像素自带这个亮度，flip 不再施加；
-        // 若中途渐亮继续推进，BACK_BUF 与目标亮度就会不一致（要么偏亮要么
-        // 偏暗）。启动转场只有 300~600ms，冻结的视觉差异不可见。
-        let level = super::current_flip_level();
-        LAUNCH_LVL = level;
-        // 快照压暗 + 亮度一次化：launch_blit 每帧的「压暗桌面快照」背景在这里
-        // 一次完成，输出即最终像素（见 darken_frame_buf 注释），转场各帧只做
-        // memcpy —— flip 的逐像素亮度 LUT 也一并省掉。
+        // 快照压暗一次化：launch_blit 每帧的「压暗桌面快照」背景在这里一次
+        // 完成，转场各帧只做 memcpy。
         //
-        // 打断返回转场时快照源是**已烘焙过亮度**的返回帧：再乘一次亮度会双双
-        // 压暗（桌面 ×0.85 又 ×0.85），所以只施加压暗（level=100 的表 =
-        // 165/255），结果仍等于正常启动转场的 ×0.55。
-        let src_baked = interrupt_return && RETURN_LVL != u32::MAX;
-        darken_frame_buf(if src_baked { 100 } else { level });
+        // 屏幕亮度不在这里处理：合成器在 canvas→back 时统一施加，所以无论
+        // 快照来自普通桌面还是「打断返回转场」的帧，都不存在「源已烘过、
+        // 再乘就双暗」的问题 —— 那类判断随客户端亮度烘焙一起消失了。
+        darken_frame_buf();
         // 预渲染应用图标瓦片（32x32 圆角图标），供启动动画放大使用。
         let app = &APPS[app_idx];
         TILE_MODE = true;
         draw_app_icon(app, 0, 0, ICON_SIZE);
         TILE_MODE = false;
-        prepare_launch_tile(level);
+        prepare_launch_tile();
         LAUNCH_PAINTS = 0;
         LAUNCH_PID = pid;
         LAUNCH_IDX = app_idx;
@@ -1163,26 +1084,21 @@ pub fn start_return(app_idx: usize) {
         // 返回转场桌面（2026-10-18 上滑退出卡顿修复）：优先复用应用前台
         // 空闲期预烘焙的 DESK_BUF（desk_bake_for_return）——launcher 在
         // 应用前台期间持续运行且不渲染桌面，烘焙结果与应用退出时刻的
-        // 桌面完全一致。仅未烘焙/壁纸变化/亮度变化时才在手势路径上整屏
-        // 重渲染（TCG 下 ~百毫秒级 TFF 图标重绘 = 上滑退出「卡一下」的主因；
-        // 亮度变化同理：预烘焙的 DESK_BUF 已按旧亮度定死，无法逆推）。
-        let level = super::current_flip_level();
-        if !DESK_PRERENDERED || wp_changed || DESK_BAKED_LVL != level {
+        // 桌面完全一致。仅未烘焙/壁纸变化时才在手势路径上整屏重渲染
+        // （TCG 下 ~百毫秒级 TFF 图标重绘 = 上滑退出「卡一下」的主因）。
+        //
+        // 亮度变化不再需要兜底重绘：DESK_BUF 存的是原始像素，合成器会按
+        // 当前亮度重新烘焙，不存在「按旧亮度定死、无法逆推」的问题。
+        if !DESK_PRERENDERED || wp_changed {
             let t_r0 = now_us();
             draw_desktop_full();
             let t_r1 = now_us();
             DESK_BUF.copy_from_slice(&BACK_BUF);
-            bake_buf(&mut DESK_BUF[..], level);
-            DESK_BAKED_LVL = level;
             DESK_PRERENDERED = true;
             print("[motion] 返回桌面兜底渲染 ");
             print_dec(((t_r1 - t_r0) / 1000) as u32);
             print("ms（未命中预烘焙）\n");
         }
-        // 应用末帧同样烘焙亮度：此后转场各帧由「已烘焙桌面 + 已烘焙应用帧」
-        // 合成，BACK_BUF 即最终像素，flip 直接 memcpy。
-        bake_buf(&mut FRAME_BUF[..], level);
-        RETURN_LVL = level;
         // 恢复基准 = 全屏：首帧先把整幅桌面恢复进 BACK_BUF 再合成应用帧。
         DESK_RET_PREV = [0, 0, display_w() as i32 - 1, display_h() as i32 - 1];
         let (hx, hy) = icon_center(app_idx);
