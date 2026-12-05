@@ -2421,13 +2421,16 @@ fn dump_layout() {
                     l.flush();
                 } else if let ItemKind::Folder = PLACED[i].kind {
                     let (x, y, w, h) = item_rect(&PLACED[i], GRID_COLS);
-                    print("[launcher] folder tools page=");
-                    print_dec(p as u32);
-                    print(" cx=");
-                    print_dec((x + w / 2) as u32);
-                    print(" cy=");
-                    print_dec((y + h / 2) as u32);
-                    print("\n");
+                    // 和其它布局行一样整行一次写出（理由见 dump_layout 上方注释）。
+                    let mut l = LineBuf::new();
+                    l.push("[launcher] folder tools page=");
+                    l.push_dec(p as u32);
+                    l.push(" cx=");
+                    l.push_dec((x + w / 2) as u32);
+                    l.push(" cy=");
+                    l.push_dec((y + h / 2) as u32);
+                    l.push("\n");
+                    l.flush();
                 }
             }
         }
