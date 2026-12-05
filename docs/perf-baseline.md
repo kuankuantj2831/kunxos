@@ -358,8 +358,18 @@ vfork 之后 launcher 第一次出现「阻塞再唤醒」的形态，立刻暴�
 ### 8.5 还没做
 
 - vfork 期间 launcher 是**冻结**的（这是 vfork 的定义）：占位页在应用 exec 的
-  30–50ms 里不呼吸。要恢复动画得把「启动窗口」从 launcher 主循环里拆出去
+  20–48ms 里不呼吸。要恢复动画得把「启动窗口」从 launcher 主循环里拆出去
   （独立 surface / 让子进程自己先画占位页），成本远大于收益，先记录。
-- 启动门闸 `gate_release` 之后应用侧 `font_init` 仍要等约 1.4–1.5s（files
-  1477ms、music 987ms）——这是**既有的**门闸写入/轮询开销，与 vfork 无关，
-  但它是目前应用启动耗时里最大的一块。
+- **启动门闸不是瓶颈，转场才是**。加了常驻打点 `[perf] 门闸放行 Nms` 之后
+  实测 `gate_release()` 只要 0–12ms（此前「写门闸 1.4s」的猜测是错的）。
+  但 files/music 的 `[perf] font_init` 仍是 1102–1569ms —— 放行发生在启
+  动转场（`[motion] 启动过渡：12 frames`）结束时，反推**转场本身要 ~1.06s**
+  （≈88ms/帧，稳态只有 6.5ms/帧）；不等待门闸的 store/settings 则只有
+  23–32ms。待查方向：转场期间子进程每 5ms 一次的
+  `openat+read+close` 门闸轮询与 launcher 抢 vfs/CPU，或转场全屏缩放+白闪
+  的软渲染成本。修法候选：门闸改成廉价共享标志（专用 syscall / 共享页），
+  或在转场开始前就放行、用白闪盖住应用首帧。
+- execve 路径的串口诊断（`[diag] 加载/data ptr/pt boxa`、`[execve-diag]`、
+  `[vfs-dbg] resolve 失败`）已全部收进 `ELF_DIAG` / `VFS_PKG_DIAG` 常量，
+  默认关闭：每次 exec 约 250 字符，TCG 下 baud 反压正好落在 vfork 父进程
+  阻塞等待的窗口里。实测省 3–8ms（ELF 加载 14–27ms 是大头）。

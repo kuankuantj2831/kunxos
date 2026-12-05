@@ -1273,7 +1273,15 @@ pub fn motion_advance(now: u64) -> bool {
                     // Finish all launcher writes before the child can paint its
                     // first frame. A faster font init exposes this handoff race.
                     placeholder_stop();
+                    // 门闸放行是应用首帧的**唯一**前置条件：子进程在
+                    // `ttf_text::font_init` 末尾轮询这个文件，看到 '1' 才继续
+                    // 字体加载与首帧。所以这一行的耗时直接叠加到应用启动
+                    // 时间里，[perf] 打点留在这里用于盯住它。
+                    let t_gate = now_us();
                     gate_release();
+                    print("[perf] 门闸放行 ");
+                    print_dec(((now_us() - t_gate) / 1000) as u32);
+                    print("ms（应用首帧在此之后才开始）\n");
                     // 进入前台管理态（非阻塞；应用退出/后台化由 app_life 处理）
                     super::app_life::launch_complete(app, pid);
                     // 返回 false：本帧不应再触发主循环重绘 —— phase 已置 Idle，

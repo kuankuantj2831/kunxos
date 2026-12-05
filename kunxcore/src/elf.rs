@@ -28,6 +28,14 @@ use crate::timer;
 use crate::vfs;
 use crate::vm;
 
+/// 诊断开关：execve / ELF 加载路径的逐次串口打印。
+///
+/// 这些打点是定位「用户态 PC=0 / 陷阱帧损坏」时期加的，每次 exec 约 250
+/// 字符走 UART：TCG 下 baud 反压约二十几毫秒，而且**正好落在 vfork 父进程
+/// 阻塞等待的窗口里**（父进程等的就是子进程 exec 完）——是应用启动耗时中
+/// 占比最大的一段纯观测开销。故障复现时置 true 即可恢复全部原始打点。
+const ELF_DIAG: bool = false;
+
 /// 用户进程数量上限（与 `process` 进程表一致）。
 ///
 /// 随 `process::MAX_PROC` 扩到 24：进程表扩大后若 ELF 运行时表仍是 16，
@@ -182,12 +190,14 @@ pub fn load(data: &[u8]) -> Result<ElfImage, i32> {
     if data.len() < 72 {
         return Err(-1);
     }
-    crate::kinfo! {
-        crate::uart_send_str("[diag] 加载 len=");
-        crate::print_dec(data.len() as u64);
-        crate::uart_send_str(" magic=");
-        crate::print_hex(rd_u32(data, 0) as u64);
-        crate::uart_send_str("\n");
+    if ELF_DIAG {
+        crate::kinfo! {
+            crate::uart_send_str("[diag] 加载 len=");
+            crate::print_dec(data.len() as u64);
+            crate::uart_send_str(" magic=");
+            crate::print_hex(rd_u32(data, 0) as u64);
+            crate::uart_send_str("\n");
+        }
     }
     if rd_u32(data, 0) != ELF_MAGIC {
         return Err(-1);
@@ -218,12 +228,14 @@ pub fn load(data: &[u8]) -> Result<ElfImage, i32> {
     }
 
     let v64_entry = unsafe { core::ptr::read_volatile(data.as_ptr().add(64)) };
-    crate::kinfo! {
-        crate::uart_send_str("[diag] data ptr=");
-        crate::print_hex(data.as_ptr() as u64);
-        crate::uart_send_str(" v64-entry=");
-        crate::print_hex(v64_entry as u64);
-        crate::uart_send_str("\n");
+    if ELF_DIAG {
+        crate::kinfo! {
+            crate::uart_send_str("[diag] data ptr=");
+            crate::print_hex(data.as_ptr() as u64);
+            crate::uart_send_str(" v64-entry=");
+            crate::print_hex(v64_entry as u64);
+            crate::uart_send_str("\n");
+        }
     }
     // 根页表 OOM：物理内存耗尽时干净失败（无已分配资源需要回滚）。
     let mut pt = match vm::ProcPageTable::try_new_boxed() {
@@ -232,14 +244,16 @@ pub fn load(data: &[u8]) -> Result<ElfImage, i32> {
     };
     let v64_after = unsafe { core::ptr::read_volatile(data.as_ptr().add(64)) };
     let boxa = (&*pt as *const vm::ProcPageTable) as usize;
-    crate::kinfo! {
-        crate::uart_send_str("[diag] pt boxa=");
-        crate::print_hex(boxa as u64);
-        crate::uart_send_str(" datap=");
-        crate::print_hex(data.as_ptr() as u64);
-        crate::uart_send_str(" v64-after=");
-        crate::print_hex(v64_after as u64);
-        crate::uart_send_str("\n");
+    if ELF_DIAG {
+        crate::kinfo! {
+            crate::uart_send_str("[diag] pt boxa=");
+            crate::print_hex(boxa as u64);
+            crate::uart_send_str(" datap=");
+            crate::print_hex(data.as_ptr() as u64);
+            crate::uart_send_str(" v64-after=");
+            crate::print_hex(v64_after as u64);
+            crate::uart_send_str("\n");
+        }
     }
     let mut brk = 0usize;
     let mut mapped = 0usize;
@@ -1051,13 +1065,15 @@ pub fn execve(path: &str, argv: &[&str], envp: &[&str], f: &mut TrapFrame) -> i3
     // （残留值会被 syscall 返回路径恢复进用户态 → 浮点计算错乱 → 跳垃圾地址）。
     let fb = (f as *mut TrapFrame) as *mut u8;
     unsafe { core::ptr::write_bytes(fb.add(0x120), 0, 0x328 - 0x120) };
-    // [诊断] 记录 execve 设置的初始栈顶与入口（核对 PC=0 故障中 sp 是否错位）
-    crate::kinfo! {
-        crate::uart_send_str("[execve-diag] entry=");
-        crate::print_hex(entry as u64);
-        crate::uart_send_str(" stack_top=");
-        crate::print_hex(stack_top as u64);
-        crate::uart_send_str("\n");
+    if ELF_DIAG {
+        // [诊断] 记录 execve 设置的初始栈顶与入口（核对 PC=0 故障中 sp 是否错位）
+        crate::kinfo! {
+            crate::uart_send_str("[execve-diag] entry=");
+            crate::print_hex(entry as u64);
+            crate::uart_send_str(" stack_top=");
+            crate::print_hex(stack_top as u64);
+            crate::uart_send_str("\n");
+        }
     }
     0
 }

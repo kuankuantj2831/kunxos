@@ -93,6 +93,13 @@ impl FileType {
 /// 256 项 × 40 字节 ≈ 10KB BSS（可接受）：32 项时 GUI 系统服务（displayd/
 /// audiod/rild 等各持 fd）+ 应用同时打开极易耗尽，表满后所有进程 open 全部
 /// 失败（表现为「无法打开应用」类故障）。
+/// 诊断开关：`/var/lib/pkg` 路径的解析/打开失败打印。
+///
+/// 系统内置应用没有 `/var/lib/pkg/installed/<key>` 记录，这条「失败」是
+/// **正常路径**，每次启动都要走一遍并按行打串口。Ubuntu/TCG 下几十字符的
+/// 反压就落在应用启动的 vfork 等待窗口里，纯属噪声，默认关闭。
+const VFS_PKG_DIAG: bool = false;
+
 const MAX_OPEN: usize = 256;
 
 /// 一个已打开的文件。
@@ -679,8 +686,8 @@ fn open_impl(path: &str, flags: u32) -> i32 {
         };
         let fd = open_file(dev, ino, typ, rdev, flags);
         if fd < 0 {
-            // 临时诊断：区分 resolve 成功但 open_file 失败
-            if path.starts_with("/var/lib/pkg") {
+            // 诊断：区分 resolve 成功但 open_file 失败
+            if VFS_PKG_DIAG && path.starts_with("/var/lib/pkg") {
                 crate::uart_send_str("[vfs-dbg] open_file 失败 path=");
                 crate::uart_send_str(path);
                 crate::uart_send_str(" typ=");
@@ -694,8 +701,8 @@ fn open_impl(path: &str, flags: u32) -> i32 {
         }
         return fd;
     }
-    // 临时诊断：resolve 阶段失败
-    if path.starts_with("/var/lib/pkg") {
+    // 诊断：resolve 阶段失败（系统内置应用没有 installed 记录，属正常路径）
+    if VFS_PKG_DIAG && path.starts_with("/var/lib/pkg") {
         crate::uart_send_str("[vfs-dbg] resolve 失败 path=");
         crate::uart_send_str(path);
         crate::uart_send_str("\n");
