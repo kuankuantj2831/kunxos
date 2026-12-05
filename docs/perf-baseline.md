@@ -360,15 +360,36 @@ vfork 之后 launcher 第一次出现「阻塞再唤醒」的形态，立刻暴�
 - vfork 期间 launcher 是**冻结**的（这是 vfork 的定义）：占位页在应用 exec 的
   20–48ms 里不呼吸。要恢复动画得把「启动窗口」从 launcher 主循环里拆出去
   （独立 surface / 让子进程自己先画占位页），成本远大于收益，先记录。
-- **启动门闸不是瓶颈，转场才是**。加了常驻打点 `[perf] 门闸放行 Nms` 之后
-  实测 `gate_release()` 只要 0–12ms（此前「写门闸 1.4s」的猜测是错的）。
-  但 files/music 的 `[perf] font_init` 仍是 1102–1569ms —— 放行发生在启
-  动转场（`[motion] 启动过渡：12 frames`）结束时，反推**转场本身要 ~1.06s**
-  （≈88ms/帧，稳态只有 6.5ms/帧）；不等待门闸的 store/settings 则只有
-  23–32ms。待查方向：转场期间子进程每 5ms 一次的
-  `openat+read+close` 门闸轮询与 launcher 抢 vfs/CPU，或转场全屏缩放+白闪
-  的软渲染成本。修法候选：门闸改成廉价共享标志（专用 syscall / 共享页），
-  或在转场开始前就放行、用白闪盖住应用首帧。
+- **启动门闸不是瓶颈，转场里 `flip()` 的亮度 LUT 才是**（2026-12-05 查清，
+  此前「openat 轮询抢 CPU」的猜测是错的）。
+  - `[perf] 门闸放行 0–12ms`：`gate_release()` 本身很快。
+  - `[perf] 门闸轮询 62 次 等待=430ms syscall=11ms 占比=2%`：子进程每 5ms
+    一次的 `openat+read+close` 只占轮询时间的 2–4%，12 次/秒的 syscall
+    不足以抢走 launcher 的 CPU。
+  - `[perf] 转场帧` 把每帧拆成 render / flip / memcpy / present：
+    render 11–21ms（全屏缩放+白闪+瓦片采样都在这里，**不是**瓶颈），
+    flip 5–9ms（lvl=100）或 **92–193ms（lvl=85）**，其中 memcpy→FB 段
+    （=（`lvl<100` 时）亮度 LUT 扫描）单独就有 **118–141ms/帧**，
+    内核 `present` 只有 3–9ms。
+  - 结果：转场 13–30 帧 × 13–41ms = 0.4–0.6s（lvl=100）；
+    亮度 <100 时 6–8 帧 × ~190ms = **1.4–1.7s**。
+  - 根因链：`flip()` 在 `lvl<100` 走逐像素 LUT（518400 px × 3 次查表），
+    TCG 下约 20–50 倍于同尺寸 memcpy；而 lvl 会**中途掉到 85** ——
+    settings 的默认亮度就是 85，`wallpaper_sync_from_prefs()` 在应用返回
+    桌面时重读 `/data/oobe/brightness`，于是「访问过设置页之后」的每次
+    启动都落在 LUT 路径。实测 18 次启动：Settings 之前 5 次 flip=4–9ms，
+    Settings 之后 13 次 flip=92–193ms，断点正好在 Settings。
+- **亮度 LUT 的微优化没有出路**：改成「单表 5-6-5 索引、每像素只查 1 次」
+  实测反而更慢（146ms vs 108ms/帧）——瓶颈是指令数，不是查表次数。
+  同理，「搬到内核 present 里做」也不会变快（同样的像素循环、同样的 TCG）。
+  真正的修法是**别每帧扫全屏**：把亮度烘焙进转场用的缓存层
+  （`darken_frame_buf()` 已在转场开始时一次性压暗快照，把亮度系数并进去；
+  `prepare_launch_tile()` 的 112×112 瓦片同理；占位页调色板一起改），
+  转场期间 `flip()` 恒走 memcpy。预期 8 帧 × (render 15ms + flip 6ms)
+  ≈ 0.2–0.4s，并把被 LUT 抢走的 ~1.2s CPU 还给子进程的字体解析。
+- **更广的欠债**：任何 `BRIGHTNESS < 100` 下的整屏 flip 都要付这 100–140ms
+  （桌面翻页/控制中心等全屏动画同在 6–9fps），不只是启动转场。
+  长期解是「按亮度烘焙缓存层 / 面板 gamma」，短期至少先让转场不吃这笔。
 - execve 路径的串口诊断（`[diag] 加载/data ptr/pt boxa`、`[execve-diag]`、
   `[vfs-dbg] resolve 失败`）已全部收进 `ELF_DIAG` / `VFS_PKG_DIAG` 常量，
   默认关闭：每次 exec 约 250 字符，TCG 下 baud 反压正好落在 vfork 父进程

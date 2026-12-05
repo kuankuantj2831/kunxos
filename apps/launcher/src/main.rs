@@ -28,6 +28,31 @@ use kunxui::display;
 static mut ANIMATION_QUALITY: display::AnimationQuality = display::AnimationQuality::new();
 static mut FRAME_TARGET_MILLIHZ: u32 = 240_000;
 
+// ===== 启动转场逐帧成本（常驻打点）=====
+// 转场名义 300ms，实测 0.4~0.6s（lvl=100）或 1.4~1.7s（lvl<100）。
+// 已查清的分工（2026-12-05，见 docs/perf-baseline.md 8.5）：render 11~21ms
+// （全屏缩放 + 白闪 + 瓦片采样，**不是**瓶颈）、flip 5~9ms / 92~193ms、
+// 其中 memcpy→FB 段（`lvl<100` 时即逐像素亮度 LUT）118~141ms、内核 present
+// 3~9ms。门闸轮询的 syscall 只占 2~4%，与转场时长无关。
+// 「工作」= frame_start..elapsed 的纯 CPU 段；「周期」= 相邻帧 frame_start
+// 之差，周期 − 工作 = 睡眠/被抢占；两者接近说明是自己在烧 CPU。
+static mut TR_FRAMES: u32 = 0;
+static mut TR_WORK_SUM: u64 = 0;
+static mut TR_WORK_MAX: u64 = 0;
+static mut TR_PERIOD_SUM: u64 = 0;
+static mut TR_PERIOD_MAX: u64 = 0;
+static mut TR_RENDER_SUM: u64 = 0;
+static mut TR_FLIP_SUM: u64 = 0;
+// flip 内部两段：BACK_BUF→FB 的 memcpy 与 FBIO_PRESENT 内核呈现。
+static mut FLIP_COPY_US: u64 = 0;
+static mut FLIP_IOCTL_US: u64 = 0;
+static mut TR_COPY_SUM: u64 = 0;
+static mut TR_IOCTL_SUM: u64 = 0;
+static mut TR_PREV_START: u64 = 0;
+// 亮度 LUT 扫描（lvl<100 时的逐像素路径）单帧耗时，用来盯住这条慢路径。
+static mut TR_LUT_SUM: u64 = 0;
+static mut TR_LUT_N: u32 = 0;
+
 /// 启动计时：`k_main` 入口记起点，首帧上屏时打印 `[boot] first_frame <ms>ms`。
 ///
 /// launcher 有自带的 `fb_init`（不用 kunxui 那版），所以 kunxui 里的同名打点
@@ -2799,7 +2824,9 @@ fn rebuild_brightness_lut(level: u32) {
 /// 调用过则只拷贝/提交已标记的矩形 —— 时钟/光标/通知等局部更新从 2MB
 /// 整屏 memcpy 降到矩形级拷贝。
 /// 亮度 < 100（含开机/解锁渐亮期 B8 的有效亮度）时经 LUT 查表缩放
-/// （级别改变时重建，避免每帧每像素乘除）。
+/// （级别改变时重建，避免每帧每像素乘除）。**这条路径很贵**：TCG 下整屏
+/// 518400 像素 × 3 次查表 ≈ 110~140ms/帧，是同尺寸 memcpy 的 20~50 倍
+/// （见 `[perf] LUT扫描`）。启动转场在 lvl=85 时 8 帧 × ~190ms 就是这么来的。
 /// 显存是否归 launcher 所有。
 ///
 /// 应用进前台（启动转场完成 / 恢复完成）后 `/dev/fb0` 归应用独占：launcher
@@ -2817,6 +2844,8 @@ fn launcher_owns_fb() -> bool {
 
 fn flip() {
     unsafe {
+        FLIP_COPY_US = 0;
+        FLIP_IOCTL_US = 0;
         if FB.is_null() {
             return;
         }
@@ -2841,18 +2870,25 @@ fn flip() {
             restore_cursor_under();
             mark_dirty(ox, oy, CUR_UW as u32, CUR_UH as u32);
         }
+        // [诊断] flip 两段耗时：memcpy(BACK_BUF→FB) 与 FBIO_PRESENT。
+        let tr_c0 = now_us();
         if DIRTY_FULL {
             if FB_W == display_w() && FB_H == display_h() && FB_STRIDE_PX == display_w() {
                 if lvl >= 100 {
                     core::ptr::copy_nonoverlapping(BACK_BUF.as_ptr(), FB, display_w() * display_h());
                 } else {
-                    for i in 0..display_w() * display_h() {
+                    // [诊断] 只计 LUT 扫描本身，与 flip 的其余部分分开。
+                    let tl0 = now_us();
+                    let npx = display_w() * display_h();
+                    for i in 0..npx {
                         let p = BACK_BUF[i];
                         let r = BRIGHTNESS_LUT[((p >> 16) & 0xFF) as usize];
                         let g = BRIGHTNESS_LUT[((p >> 8) & 0xFF) as usize];
                         let b = BRIGHTNESS_LUT[(p & 0xFF) as usize];
                         *FB.add(i) = (r << 16) | (g << 8) | b;
                     }
+                    TR_LUT_SUM = TR_LUT_SUM.saturating_add(now_us().saturating_sub(tl0));
+                    TR_LUT_N += 1;
                 }
             } else {
                 let w = FB_W.min(display_w());
@@ -2904,12 +2940,17 @@ fn flip() {
                 }
             }
         }
+        let tr_c1 = now_us();
         if MOUSE_SEEN && !cursor_sprite::host_cursor() {
             save_cursor_under(CURSOR_X, CURSOR_Y);
             draw_cursor_fb();
             mark_dirty(CUR_UNDER_X, CUR_UNDER_Y, CUR_UW as u32, CUR_UH as u32);
         }
+        let tr_p0 = now_us();
         fb_submit_present();
+        let tr_p1 = now_us();
+        FLIP_COPY_US = tr_c1.saturating_sub(tr_c0);
+        FLIP_IOCTL_US = tr_p1.saturating_sub(tr_p0);
         // 首帧上屏：把「打开慢」拆成 字体/图标加载 与 首帧渲染 两段。
         // 必须挂在这里——桌面首帧是进入主循环前直接 render+flip 的，
         // 挂在循环里量到的是「第一次输入触发的重绘」，读数虚假。
@@ -9314,8 +9355,20 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         // 3. 仅在需要时重绘：整屏（内容/动画变化）或状态栏局部（分钟变化）。
         //    鼠标移动走 overlay 快速路径（move_cursor_fb），不触发整屏重绘。
         if unsafe { NEEDS_REDRAW } {
+            // [诊断] 本帧 render / flip 两段耗时（只在启动转场期间累计）
+            let tr_t0 = now_us();
             render_frame();
+            let tr_t1 = now_us();
             flip();
+            let tr_t2 = now_us();
+            unsafe {
+                if MOTION.phase == Phase::Launch {
+                    TR_RENDER_SUM += tr_t1.saturating_sub(tr_t0);
+                    TR_FLIP_SUM += tr_t2.saturating_sub(tr_t1);
+                    TR_COPY_SUM += FLIP_COPY_US;
+                    TR_IOCTL_SUM += FLIP_IOCTL_US;
+                }
+            }
             // 首帧上屏的计时已移到 flip() 内部（此处只重绘，不一定首次上屏：
             // 桌面首帧在进入主循环前就 flip 过了，挂在这里会把"第一次输入触发的
             // 重绘"当成首帧，读数虚假）。
@@ -9349,6 +9402,64 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
         }
 
         let elapsed = now_us().saturating_sub(frame_start);
+        // [诊断] 启动转场逐帧统计：工作/周期/两段耗时，转场结束时汇总一行。
+        unsafe {
+            if MOTION.phase == Phase::Launch {
+                if TR_FRAMES > 0 {
+                    let period = frame_start.saturating_sub(TR_PREV_START);
+                    TR_PERIOD_SUM += period;
+                    if period > TR_PERIOD_MAX {
+                        TR_PERIOD_MAX = period;
+                    }
+                }
+                TR_PREV_START = frame_start;
+                TR_FRAMES += 1;
+                TR_WORK_SUM += elapsed;
+                if elapsed > TR_WORK_MAX {
+                    TR_WORK_MAX = elapsed;
+                }
+            } else if TR_FRAMES > 0 {
+                let n = TR_FRAMES as u64;
+                print("[perf] 转场帧 n=");
+                print_dec(TR_FRAMES);
+                print(" 工作avg=");
+                print_dec((TR_WORK_SUM / n / 1000) as u32);
+                print("ms max=");
+                print_dec((TR_WORK_MAX / 1000) as u32);
+                print("ms | 周期avg=");
+                print_dec((TR_PERIOD_SUM / n / 1000) as u32);
+                print("ms max=");
+                print_dec((TR_PERIOD_MAX / 1000) as u32);
+                print("ms | 其中render=");
+                print_dec((TR_RENDER_SUM / n / 1000) as u32);
+                print("ms flip=");
+                print_dec((TR_FLIP_SUM / n / 1000) as u32);
+                print("ms（memcpy=");
+                print_dec((TR_COPY_SUM / n / 1000) as u32);
+                print("ms present=");
+                print_dec((TR_IOCTL_SUM / n / 1000) as u32);
+                print("ms）\n");
+                if TR_LUT_N > 0 {
+                    print("[perf] LUT扫描 单帧=");
+                    print_dec((TR_LUT_SUM / TR_LUT_N as u64 / 1000) as u32);
+                    print("ms（");
+                    print_dec(TR_LUT_N);
+                    print(" 帧）\n");
+                }
+                TR_FRAMES = 0;
+                TR_WORK_SUM = 0;
+                TR_WORK_MAX = 0;
+                TR_PERIOD_SUM = 0;
+                TR_PERIOD_MAX = 0;
+                TR_RENDER_SUM = 0;
+                TR_COPY_SUM = 0;
+                TR_IOCTL_SUM = 0;
+                TR_LUT_SUM = 0;
+                TR_LUT_N = 0;
+                TR_FLIP_SUM = 0;
+                TR_PREV_START = 0;
+            }
+        }
         // 4.5 转场停滞压缩：宿主机高负载 / TCG 卡顿下单帧可能耗时数百毫秒，
         //    启动/返回转场会看起来"卡死"。单帧耗时 >250ms 时把转场时钟提前
         //    相应时间，使转场在 1-2 帧内收敛到完成（应用立即出现），

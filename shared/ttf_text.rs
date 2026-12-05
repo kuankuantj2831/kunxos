@@ -66,12 +66,68 @@ fn now_us() -> u64 {
     let nsec = u64::from_le_bytes([tv[8], tv[9], tv[10], tv[11], tv[12], tv[13], tv[14], tv[15]]);
     sec * 1_000_000 + nsec / 1_000
 }
+/// 门闸轮询诊断：打印「轮询次数 / 总等待 / 其中 syscall 占用 / 睡眠占用」。
+///
+/// 启动转场 1.0~1.1s（≈88ms/帧，稳态 6.5ms/帧）有两个嫌疑：子进程每 5ms 一次
+/// `openat+read+close` 与 launcher 抢 CPU，或转场本身画得贵。这行打点直接给出
+/// syscall 占轮询周期的比例：syscall 占比高 → 轮询在烧 CPU；占比低 → 睡眠正常，
+/// 嫌疑归 launcher 侧。
+fn gate_diag(polls: u32, wait_us: u64, sys_us: u64) {
+    let mut buf = [0u8; 96];
+    let mut n = 0;
+    let put = |buf: &mut [u8; 96], n: &mut usize, s: &str| {
+        for &c in s.as_bytes() {
+            if *n < buf.len() {
+                buf[*n] = c;
+                *n += 1;
+            }
+        }
+    };
+    let put_num = |buf: &mut [u8; 96], n: &mut usize, v: u64| {
+        let mut digits = [0u8; 12];
+        let mut d = 0;
+        let mut x = v;
+        loop {
+            digits[d] = b'0' + (x % 10) as u8;
+            d += 1;
+            x /= 10;
+            if x == 0 {
+                break;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            if *n < buf.len() {
+                buf[*n] = digits[d];
+                *n += 1;
+            }
+        }
+    };
+    put(&mut buf, &mut n, "[perf] 门闸轮询 ");
+    put_num(&mut buf, &mut n, polls as u64);
+    put(&mut buf, &mut n, " 次 等待=");
+    put_num(&mut buf, &mut n, wait_us / 1000);
+    put(&mut buf, &mut n, "ms syscall=");
+    put_num(&mut buf, &mut n, sys_us / 1000);
+    put(&mut buf, &mut n, "ms 占比=");
+    put_num(&mut buf, &mut n, if wait_us > 0 { sys_us * 100 / wait_us } else { 0 });
+    put(&mut buf, &mut n, "%\n");
+    unsafe {
+        syscall3(SYS_WRITE, 1, buf.as_ptr() as usize, n);
+    }
+}
+
 /// 等待 launcher 启动动画完成（门控放行）。文件不存在或内容为 "1" 立即返回；
 /// 内容为 "2" 表示 launcher 取消了本次启动（上划打断），应用应直接退出。
 pub fn wait_launch_gate() {
     // 最多等待 3 秒，避免异常情况下应用永久挂起。
     let deadline = now_us() + 3_000_000;
+    let t_all = now_us();
+    let mut polls = 0u32;
+    let mut sys_us = 0u64;
     loop {
+        polls += 1;
+        let t_sys = now_us();
         let fd = unsafe { syscall3(SYS_OPENAT, AT_FDCWD, GATE_PATH.as_ptr() as usize, 0) };
         if (fd as isize) < 0 {
             return; // 文件不存在：非 launcher 启动，直接放行
@@ -79,7 +135,12 @@ pub fn wait_launch_gate() {
         let mut buf = [0u8; 4];
         let n = unsafe { syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, 4) };
         unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        sys_us += now_us().saturating_sub(t_sys);
         if n == 1 && buf[0] == b'1' {
+            let waited = now_us().saturating_sub(t_all);
+            if waited > 3_000 {
+                gate_diag(polls, waited, sys_us);
+            }
             return; // launcher 已放行
         }
         if n == 1 && buf[0] == b'2' {
