@@ -178,6 +178,12 @@ const FBIO_PRESENT: usize = 0x4603;
 /// 应用只画原始像素，亮度是合成器持有的单一真值（见 compositor 亮度段）。
 const FBIO_SET_BRIGHTNESS: usize = 0x4606;
 
+/// 亮度下限（与 settings 的 `cfg::BRIGHTNESS_MIN` 一致）。
+///
+/// 低于 25% 时整屏乘出来基本不可读；而偏好文件若被写坏成 0，开机就是黑屏、
+/// 用户没法操作恢复。控制中心的亮度滑块也按这个下限夹。
+const BRIGHTNESS_MIN: u32 = 25;
+
 /// 单帧脏矩形上限（与内核 MAX_DIRTY 一致；超限退化为整屏）。
 const MAX_DIRTY: usize = 32;
 
@@ -1814,7 +1820,7 @@ fn load_preferences() {
         WIFI_ENABLED = read_number(WIFI_PATH, 1) != 0;
         // 默认 100（全亮度）：flip 走纯 memcpy 路径而非逐像素 LUT，
         // 整屏翻转从 ~150 万次查表降到一次 2MB 拷贝（TCG 下收益显著）。
-        BRIGHTNESS = read_number(BRIGHTNESS_PATH, 100).clamp(25, 100);
+        BRIGHTNESS = read_number(BRIGHTNESS_PATH, 100).clamp(BRIGHTNESS_MIN, 100);
         GRID_COLS = if read_number(GRID_PATH, 4) == 5 { 5 } else { 4 };
         WGT_MASK = read_number(WIDGETS_MASK_PATH, 0x1F) & 0x1F;
         let n = read_file(FOLDER_NAME_PATH, &mut FOLDER_NAME);
@@ -2705,6 +2711,20 @@ fn boot_fade_level() -> u32 {
         }
         let lvl = (BRIGHTNESS as f32 * boot_fade_alpha(mono_us()) + 0.5) as u32;
         lvl.min(BRIGHTNESS)
+    }
+}
+
+/// 应用退出回到桌面时重读亮度偏好并强制重发一次。
+///
+/// 应用可以在前台改亮度（设置里的显示页就是这么做的，它直接推
+/// `FBIO_SET_BRIGHTNESS`），此时合成器的当前级与本进程记的 `BRIGHTNESS`
+/// 不一致；而 `sync_brightness()` 只在「级变了」时才发，`BRIGHTNESS_SENT`
+/// 还停在旧值上，于是桌面会一直用应用留下的那个亮度。
+fn reload_brightness() {
+    unsafe {
+        BRIGHTNESS = read_number(BRIGHTNESS_PATH, 100).clamp(BRIGHTNESS_MIN, 100);
+        BRIGHTNESS_SENT = u32::MAX;
+        sync_brightness();
     }
 }
 

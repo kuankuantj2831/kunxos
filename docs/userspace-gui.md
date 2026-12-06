@@ -177,6 +177,36 @@ owner 在搬运结束后补做一次呈现（`[present] 补呈现完成`）。
 强制整屏 canvas→back，`present()` 在代际不一致时把全屏当唯一脏区送扫描输出。
 两个地方都要改，少一个就是「亮度调了但没反应」。
 
+### 谁发这个 ioctl：launcher 与设置
+
+只有一个施加点，但发信号的进程有两个，两者都必须走同一个 ioctl：
+
+- `launcher::sync_brightness()`：把「用户偏好（`/data/oobe/brightness`）×
+  开机渐亮 α」合成一个级，变一次发一次。级没变时是一次整数比较。
+- `settings`：改亮度滑块要**当场可见**，所以 `cfg.rs` 的 `apply` 除写盘外直接
+  `ioctl(FB_FD, FBIO_SET_BRIGHTNESS, v)`；进应用时也按当前偏好推一次。
+
+**设置自己的 flip 不许再乘亮度。** 早期版本把亮度合进设置的 `FLIP_LUT`
+（`v * level / 100`）来省查询，合成器改革后这就成了 ×level²：85% 偏好下
+设置内画面只有 72% 亮度、比桌面暗一截，且拖动滑块看不出跨级。删掉后
+`FLIP_LUT` 只剩反色/高对比度，两个都关时退回 identity → flip 走整屏 memcpy，
+顺带把设置打开与页面转场的最大单项开销（逐像素查表）也去掉了。
+
+**应用退出后要重对齐。** 应用可能在前台改过亮度（设置就是），此时合成器
+当前级与 launcher 记的 `BRIGHTNESS` 不一致；而 `sync_brightness()` 只在
+「级变了」时才发，`BRIGHTNESS_SENT` 还停在旧值上，桌面会一直用应用留下的
+亮度。`handle_app_exit` 里调 `reload_brightness()`（重读文件 + 把
+`BRIGHTNESS_SENT` 置 `u32::MAX` + 再 sync）解决。
+
+**亮度下限 25%，三处必须同一个数。** launcher 读偏好时 clamp 到
+`BRIGHTNESS_MIN`（防止文件被写坏成 0 → 开机黑屏、无法操作恢复），设置与控制
+中心的滑块也按同一个下限夹。下限不一致就会出现「设置里拖到 10%，退出瞬间
+跳回 25%」—— 施加点和写入端必须共用一条规则。
+
+顺带一条配置坑：`settings_init()` 的 display 段原来硬 seed `brightness=85`，
+会让「打开一次设置」把桌面从 100 悄悄改成 85（launcher 默认 100，OOBE 也写
+这个文件）。现在先读 `/data/oobe/brightness`，读不到才用 85。
+
 ## 仍然存在的欠债（下一步）
 
 按收益排序。前两项需要 QEMU 实跑验证后再动：

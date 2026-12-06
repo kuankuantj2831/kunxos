@@ -427,37 +427,33 @@ pub(crate) fn fb_init() -> bool {
     }
 }
 
-/// 亮度/辅助功能 LUT：亮度 percent、反色、高对比度。
+/// 反色 / 高对比度 LUT。
 ///
-/// flip 整屏提交是每像素调用：`invert_on()`/`contrast_on()` 的配置查询与
-/// 逐通道乘除在 518k 像素 × TCG 慢宿主下实测 ~4s（应用打开卡顿的最大单项）。
-/// 三个参数都只有有限取值且变换逐通道独立，合成为一张 256 项通道 LUT，
-/// 参数不变时直接复用 —— flip 主体降为查表 + 移位组合，输出逐位一致。
+/// 亮度**不在这里**：屏幕亮度由内核合成器在 `canvas → back` 拷贝里统一施加
+/// 一次（`FBIO_SET_BRIGHTNESS`）。应用若再乘一遍就是 ×level² —— 实测 85%
+/// 偏好下设置内画面只有 72% 亮度，且比桌面暗一截。顺带的好处：无反色/无
+/// 对比度时这张表退回 identity，flip 走整屏 memcpy（原先每像素查表是设置
+/// 打开与页面转场卡顿的最大单项）。
 static mut FLIP_LUT: [u32; 256] = [0; 256];
-static mut FLIP_LUT_KEY: (i32, bool, bool) = (-1, false, false);
+static mut FLIP_LUT_KEY: (bool, bool) = (false, false);
 
 fn flip_lut() -> (&'static [u32; 256], bool) {
     unsafe {
-        let key = (
-            cfg::brightness_level().max(1),
-            cfg::invert_on(),
-            cfg::contrast_on(),
-        );
+        let key = (cfg::invert_on(), cfg::contrast_on());
         if FLIP_LUT_KEY != key {
-            let b = key.0 as u32;
             for v in 0..256u32 {
-                let mut c = v * b / 100;
-                if key.1 {
+                let mut c = v;
+                if key.0 {
                     c = 255 - c;
                 }
-                if key.2 {
+                if key.1 {
                     c = (((c as i32) - 128) * 3 / 2 + 128).clamp(0, 255) as u32;
                 }
                 FLIP_LUT[v as usize] = c;
             }
             FLIP_LUT_KEY = key;
         }
-        (&FLIP_LUT, key.0 >= 100 && !key.1 && !key.2)
+        (&FLIP_LUT, !key.0 && !key.1)
     }
 }
 
@@ -467,8 +463,20 @@ fn lut_px(c: u32, lut: &[u32; 256]) -> u32 {    (lut[((c >> 16) & 0xFF) as usize
         | lut[(c & 0xFF) as usize]
 }
 
-fn brightness_level() -> i32 {
-    cfg::brightness_level()
+/// 屏幕亮度交给合成器：本应用只把「偏好」写成一个 0..100 的级推过去，
+/// 实际乘法在 `canvas → back` 拷贝里做一次（与本应用的反色/对比度 LUT 无关）。
+pub(crate) const FBIO_SET_BRIGHTNESS: usize = 0x4606;
+
+/// 推一次亮度级（唯一施加点）。改亮度滑块时即时可见；退出设置后 launcher
+/// 会重新读 `/data/oobe/brightness` 并重发一次，两边不会各自记住旧值。
+pub(crate) fn apply_brightness(level: i32) {
+    unsafe {
+        if FB_FD < 0 {
+            return;
+        }
+        let mut buf = (level.clamp(0, 100) as u32).to_le_bytes();
+        syscall3(SYS_IOCTL, FB_FD as usize, FBIO_SET_BRIGHTNESS, buf.as_mut_ptr() as usize);
+    }
 }
 
 // ==================== 页面切换转场（鸿蒙页面转场规范：左右位移 + 缓动） ====================
@@ -1445,6 +1453,9 @@ pub extern "C" fn k_main(_argc: usize, _argv: *const usize) -> usize {
     // 加载完再画一帧」会让启动期整屏提交翻倍（整屏 flip 是应用启动最大的
     // 单项开销）；字体加载期间屏幕由 launcher 的启动占位页覆盖，无黑窗。
     unsafe { cfg::settings_init(); }
+    // 亮度由合成器施加：进本应用时推一次当前偏好，保证与桌面一致
+    // （本应用的 flip 不再乘亮度，见 flip_lut 注释）。
+    apply_brightness(cfg::brightness_level());
 
     ttf_text::font_init();
     // 标题字体：font_init 已改为按需加载（各应用启动少解析一份 ~220KB 子集），

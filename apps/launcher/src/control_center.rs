@@ -867,6 +867,9 @@ fn cc_set_slider(s: usize, px: i32) {
         let fx = cc_slider_fx(label);
         let tw = w - (fx - x);
         let v = ((((px - fx) * 100) / tw).clamp(0, 100)) as u32;
+        // 亮度与 settings 同一下限（见 main.rs 的 BRIGHTNESS_MIN）：滑到最左
+        // 停在 25%，不会出现「控制中心设 10%、重启后变 25%」。
+        let v = if s == 0 { v.clamp(super::BRIGHTNESS_MIN, 100) } else { v };
         if s == 0 {
             BRIGHTNESS = v;
             CC_BRIGHTNESS = v;

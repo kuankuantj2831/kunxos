@@ -24,6 +24,12 @@ pub(crate) const MODULES_PATH: &str = "/data/oobe/modules";
 pub(crate) const NAV_MODE_PATH: &str = "/data/oobe/nav_mode";
 pub(crate) const THEME_PATH: &str = "/data/oobe/theme";
 pub(crate) const BRIGHTNESS_PATH: &str = "/data/oobe/brightness";
+/// 亮度下限（与 launcher 的 `BRIGHTNESS_MIN` 一致）。
+///
+/// 合成器把亮度乘进 `back` 域，25% 以下在 540×960 上已基本不可读；更要紧的是
+/// launcher 读偏好时也 clamp 到 25（防止文件被写坏成 0 后整屏黑、无法操作恢复）。
+/// 两边下限不一致会出现「在设置里拖到 10%，退出瞬间跳回 25%」—— 统一到这里。
+pub(crate) const BRIGHTNESS_MIN: i32 = 25;
 pub(crate) const VOLUME_PATH: &str = "/data/oobe/volume";
 pub(crate) const LANG_PATH: &str = "/data/oobe/lang";
 pub(crate) const TZ_PATH: &str = "/data/oobe/timezone";
@@ -209,12 +215,15 @@ unsafe fn apply(cat: &str, key: &[u8]) {
 }
 
 fn apply_impl(cat: &str, key: &[u8]) {
-    // 亮度 -> /data/oobe/brightness
+    // 亮度 -> /data/oobe/brightness（launcher 读）+ 当场推给合成器。
+    // 后者是真正的施加点：本应用自己的 flip 不再乘亮度，不推这一下的话
+    // 拖动亮度滑块在设置里看不到任何变化。
     if cat == CONF_DISPLAY && key == b"brightness" {
-        let v = cfg_get_int(CONF_DISPLAY, b"brightness", 85).clamp(0, 100);
+        let v = cfg_get_int(CONF_DISPLAY, b"brightness", 85).clamp(BRIGHTNESS_MIN, 100);
         let mut num = [0u8; 12];
         let n = fmt_dec(&mut num, v as u32);
         unsafe { write_file(BRIGHTNESS_PATH, &num[..n]); }
+        apply_brightness(v);
     }
     // 深色 -> /data/oobe/theme（保留 wallpaper 后缀）
     else if cat == CONF_DISPLAY && key == b"dark_mode" {
@@ -354,7 +363,7 @@ pub(crate) fn dark_on() -> bool {
 }
 
 pub(crate) fn brightness_level() -> i32 {
-    cfg_get_int(CONF_DISPLAY, b"brightness", 85).clamp(0, 100)
+    cfg_get_int(CONF_DISPLAY, b"brightness", 85).clamp(BRIGHTNESS_MIN, 100)
 }
 
 pub(crate) fn invert_on() -> bool {
@@ -719,7 +728,29 @@ pub(crate) unsafe fn seed_all() {
         cfg_set(CONF_NET, b"ip_dns", b"10.0.2.3");
     }
     if LEN_DISPLAY == 0 {
-        cfg_set_int(CONF_DISPLAY, b"brightness", 85);
+        // 亮度默认值不能硬编码：`/data/oobe/brightness` 是 OOBE / launcher
+        // 早已在用的口径（launcher 默认 100）。写死 85 会让「打开一次设置」
+        // 把桌面亮度从 100 悄悄改成 85，也会让设置里的画面与桌面差一截。
+        // 已有文件时继承它，没有才用 85。
+        let mut nb = [0u8; 12];
+        let n = unsafe { read_file(BRIGHTNESS_PATH, &mut nb) };
+        let mut br = 85i32;
+        if n > 0 {
+            let mut v = 0i32;
+            let mut ok = false;
+            for &c in &nb[..n as usize] {
+                if c.is_ascii_digit() {
+                    v = v * 10 + (c - b'0') as i32;
+                    ok = true;
+                } else if ok {
+                    break;
+                }
+            }
+            if ok {
+                br = v.clamp(BRIGHTNESS_MIN, 100);
+            }
+        }
+        cfg_set_int(CONF_DISPLAY, b"brightness", br);
         cfg_set_int(CONF_DISPLAY, b"font_size", 1);
         cfg_set_int(CONF_DISPLAY, b"dark_mode", 1);
         cfg_set(CONF_DISPLAY, b"resolution", b"540x960");

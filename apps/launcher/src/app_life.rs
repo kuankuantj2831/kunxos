@@ -550,6 +550,9 @@ fn handle_app_exit(app_idx: usize, pid: isize, status: i32) {
         print("' 已退出，退出码=");
         print_dec(code as u32);
         print("\n");
+        // 应用可能在前台改过亮度（设置的显示页）：重读偏好并重发一次，
+        // 否则桌面会停在应用留下的亮度上（sync_brightness 只在级变时才发）。
+        reload_brightness();
         // 退出码约定：0 普通返回；1 回桌面首页；2 打开最近任务；
         // 127 = execve 失败（launch_child 子进程约定），提示启动失败。
         if code == 127 {

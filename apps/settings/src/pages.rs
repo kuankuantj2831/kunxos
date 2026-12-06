@@ -318,6 +318,8 @@ unsafe fn slider_set(_pg: i32, row: i32, x: i32) {
     let sx = ui::slider_x();
     let v = ui::slider_value(x, sx);
     if _pg as usize == PG_DISPLAY && row == 0 {
+        // 亮度下限与 launcher 一致（见 cfg::BRIGHTNESS_MIN）。
+        let v = v.clamp(cfg::BRIGHTNESS_MIN, 100);
         unsafe {
             cfg::cfg_set_int(cfg::CONF_DISPLAY, b"brightness", v);
         }
@@ -1477,7 +1479,8 @@ unsafe fn tap_display(x: i32, y: i32) -> TapEffect {
     // 滑块行。
     if y >= LIST_TOP - unsafe { SCROLL } && y < LIST_TOP - unsafe { SCROLL } + ROW_H {
         let sx = ui::slider_x();
-        let v = ui::slider_value(x, sx);
+        // 亮度下限与 launcher 一致（见 cfg::BRIGHTNESS_MIN）。
+        let v = ui::slider_value(x, sx).clamp(cfg::BRIGHTNESS_MIN, 100);
         unsafe {
             cfg::cfg_set_int(cfg::CONF_DISPLAY, b"brightness", v);
         }
