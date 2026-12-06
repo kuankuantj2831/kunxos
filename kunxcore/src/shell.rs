@@ -3055,7 +3055,7 @@ fn cmd_wc(cmd: &Command, input: &[u8], sink: &mut Sink) {
 fn cmd_uname(cmd: &Command, sink: &mut Sink) {
     let all = cmd.argc > 1 && word_str(&cmd.argv[1]) == "-a";
     if all {
-        sink.emit_str("KunxOS kunxos 1.0.0 aarch64 (KunxOS 微内核)\n");
+        sink.emit_str("KunxOS kunxos 1.0.0 riscv64 (KunxOS 微内核)\n");
     } else {
         sink.emit_str("KunxOS 1.0.0\n");
     }

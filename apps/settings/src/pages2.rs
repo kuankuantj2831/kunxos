@@ -578,20 +578,22 @@ pub(crate) unsafe fn render_about() {
     let mut y = LIST_TOP - s;
     unsafe { CONTENT_H = 0; }
 
-    let rows: [(&[u8], &[u8]); 6] = [
+    // 只列真实存在的字段。「Android 版本」一行是早期照 Android「关于手机」
+    // 抄字段表时留下的占位（值硬编码 "-"，背后没有任何数据源）：KunxOS 不是
+    // Android，这行已删除。架构串同理从 aarch64 改正为本机实际目标 riscv64。
+    let rows: [(&[u8], &[u8]); 5] = [
         (b"\xE8\xAE\xBE\xE5\xA4\x87\xE5\x90\x8D\xE7\xA7\xB0", b"KunxPhone"),
         (b"\xE5\x9E\x8B\xE5\x8F\xB7", b"Kunx-AC (QEMU virt)"),
         (b"\xE7\xB3\xBB\xE7\xBB\x9F\xE7\x89\x88\xE6\x9C\xAC", b"KUNXOS 0.9.0"),
-        (b"\xE5\x86\x85\xE6\xA0\xB8\xE7\x89\x88\xE6\x9C\xAC", b"KunxOS 0.1.0 aarch64"),
+        (b"\xE5\x86\x85\xE6\xA0\xB8\xE7\x89\x88\xE6\x9C\xAC", b"KunxOS 0.1.0 riscv64"),
         (b"\xE6\x9E\x84\xE5\xBB\xBA\xE5\x8F\xB7", b"OTA-42"),
-        (b"Android \xE7\x89\x88\xE6\x9C\xAC", b"-"),
     ];
-    let card_h = ui::card_h(6, false);
+    let card_h = ui::card_h(5, false);
     ui::draw_glass(MARGIN, y, card_w(), card_h, CARD_R);
     let mut ry = y + CARD_PAD;
     for (i, (title, value)) in rows.iter().enumerate() {
         ui::draw_picker_row(ry, title, value, false);
-        if i + 1 < 6 {
+        if i + 1 < 5 {
             ui::draw_divider(ry);
         }
         ry += ROW_H;

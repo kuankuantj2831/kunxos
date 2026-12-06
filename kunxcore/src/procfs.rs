@@ -62,7 +62,7 @@ fn render(minor: u32) -> usize {
         let buf = &mut BUF;
         buf.fill(0);
         match minor {
-            VERSION_MINOR => push_str(buf, 0, "KunxOS 0.1.0 (aarch64) rust-kernel\n"),
+            VERSION_MINOR => push_str(buf, 0, "KunxOS 0.1.0 (riscv64) rust-kernel\n"),
             UPTIME_MINOR => {
                 let pos = push_dec(buf, 0, crate::timer::now_us() / 1_000_000);
                 push_str(buf, pos, " seconds since boot\n")

@@ -3204,8 +3204,8 @@ fn sys_uname(f: &mut TrapFrame) -> i64 {
         write_cstr(buf, "KunxOS");
         write_cstr(buf + 65, "kunx");
         write_cstr(buf + 130, "1.0.0");
-        write_cstr(buf + 195, "KunxOS aarch64");
-        write_cstr(buf + 260, "aarch64");
+        write_cstr(buf + 195, "KunxOS riscv64");
+        write_cstr(buf + 260, "riscv64");
         write_cstr(buf + 325, "(none)");
     }
     0
