@@ -152,8 +152,9 @@ owner 在搬运结束后补做一次呈现（`[present] 补呈现完成`）。
 - `canvas` 是 `/dev/fb0` mmap 的目标，所有应用（含 launcher）都直接画在这里；
   它永远是原始像素，不带亮度。
 - 亮度只在 `canvas → back` 的拷贝里施加**一次**（`kunxcore/src/compositor.rs`
-  的 `copy_rect_pixels`，`level >= 100` 走整行 memcpy，否则查 256 项 LUT，
-  大矩形走 8px 水平降采样）。
+  的 `copy_rect_pixels`，`level >= 100` 走整行 memcpy，否则查 256 项 LUT；
+  大矩形按**容差游程**复用查表结果——与锚点逐通道差 ≤ 2 才复用，遇到笔画/边缘
+  立刻重算。任何"整组覆盖成组首颜色"的近似都会把 1~2px 笔画抹掉，禁止回退）。
 - `back → front` 是纯搬运（`copy_rect_raw`）。`front` 已含亮度，再查一次表就
   是 ×level²。
 
@@ -206,6 +207,25 @@ owner 在搬运结束后补做一次呈现（`[present] 补呈现完成`）。
 顺带一条配置坑：`settings_init()` 的 display 段原来硬 seed `brightness=85`，
 会让「打开一次设置」把桌面从 100 悄悄改成 85（launcher 默认 100，OOBE 也写
 这个文件）。现在先读 `/data/oobe/brightness`，读不到才用 85。
+
+### 文字基线：应用侧只有一种落位写法
+
+`y` 一律是**行顶**（`text_top(px, cy)` 的返回值），字形要自己换算到基线：
+
+```rust
+let gy = font_render::glyph_draw_top(y, g.ymin, g.height, px);        // 常规
+let gy = font_render::glyph_draw_top_bold(y, g.ymin, g.height, px);   // 标题
+// 手写等价式：gy = y + ascent - ymin - height + 1
+```
+
+**不要**直接 `y + row` 画位图：那是「按位图顶对齐」，高度不同的字（CJK 16px、
+拉丁 10~12px、带下伸部的标点）会各自贴行顶，混排行内差 2~4px。`ymin` 是
+**位图底边相对基线**的偏移、y 轴向上，所以式子里是 `− ymin` 而不是 `+ ymin`
+（browser 曾在自己的基线公式里写反，中文比拉丁高 4px）。
+
+原因：不同字号/字体的 ascent 不同，但**基线**必须相同。同一行的 16px 标题
+与 14px 数值，各自的 `text_top` 会让基线重合（75+15 = 76+14 = 90），所以按
+基线落位后左右两列天然对齐。
 
 ## 仍然存在的欠债（下一步）
 

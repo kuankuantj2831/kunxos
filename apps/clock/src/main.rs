@@ -480,12 +480,15 @@ fn ttf_glyph_px(x: i32, y: i32, cp: u32, px: f32, color: u32) -> i32 {
     let ch = core::char::from_u32(cp).unwrap_or(' ');
     if let Some(g) = ttf_text::font_render::rasterize_char(ch, px) {
         let gx = x + g.xmin;
+        // `y` 是行顶：字形按基线落位（行顶 + ascent − ymin − height + 1），
+        // 不能直接按位图顶贴行顶 —— 否则 CJK / 拉丁 / 标点各自贴顶，混排错位。
+        let gy = ttf_text::font_render::glyph_draw_top(y, g.ymin, g.height, px);
         for row in 0..g.height {
             for col in 0..g.width {
                 let a = g.data[row * g.width + col];
                 if a != 0 {
                     let px_ = gx + col as i32;
-                    let py_ = y + row as i32;
+                    let py_ = gy + row as i32;
                     if px_ >= 0 && py_ >= 0 && px_ < display_w() as i32 && py_ < display_h() as i32 {
                         let bg = unsafe { BACK_BUF[py_ as usize * display_w() + px_ as usize] };
                         put_pixel(px_, py_, ttf_text::font_render::blend(bg, color, a));

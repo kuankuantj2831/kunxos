@@ -395,8 +395,10 @@ fn draw_glyph(x: i32, baseline: i32, cp: u32, px: f32, color: u32, bold: bool, c
         return if cp >= 0x80 { 16 } else { 8 };
     };
     let gx = x + g.xmin;
-    // 位图顶行：baseline + ymin - height + 1
-    let top = baseline + g.ymin - (g.height as i32) + 1;
+    // 位图顶行：baseline − (ymin + height) + 1（ymin 是位图底边相对基线的
+    // 偏移，y 轴向上）。原来写成 `baseline + ymin`，符号反了：带下伸部（ymin<0）
+    // 的字形会被抬高 2×|ymin|，正文中文比拉丁高 4px。
+    let top = baseline - g.ymin - (g.height as i32) + 1;
     for row in 0..g.height {
         let py = top + row as i32;
         if py < ctx.clip_y || py >= ctx.clip_y + ctx.clip_h {

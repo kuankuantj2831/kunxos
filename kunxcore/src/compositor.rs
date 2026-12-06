@@ -957,27 +957,50 @@ fn copy_rect_raw(src: *mut u32, dst: *mut u32, r: Rect, width: usize) {
     }
 }
 
-/// 大矩形亮度扫描的水平降采样步长。
+/// 亮度烘焙的游程容差（逐通道，0..=255）：与当前锚点的差都 ≤ 它才复用上一次
+/// 的查表结果，否则重算并更换锚点。
 ///
-/// 亮度是**全局乘数**，相邻像素的原始值在壁纸渐变上差 1~2、在图标内部为 0，
-/// 所以每 8 个像素算一次、复制给同组其余像素，结果与逐像素的差 ≤1/255 ——
-/// 运动中的整屏动画（转场、翻页）肉眼不可分辨，而查表次数降到 1/8。
+/// 旧实现按固定 8px 分组、**无条件用组首像素的颜色覆盖整组**，理由是「壁纸渐变
+/// 相邻像素只差 1~2」。这个前提对文字不成立：笔画只有 1~2px 宽，组首一旦取到
+/// 背景色，整组墨迹就被背景抹掉 —— 实测 85% 亮度下设置页整页文字变成水平条纹
+/// （它一次 present 整屏，面积必然过阈值；launcher 的分区小矩形反而躲过了）。
 ///
-/// 只对「宽且总面积大」的矩形启用：时钟/状态栏/光标这类小矩形仍逐像素，
-/// 保证静止界面上的文字与图标边缘没有任何水平条纹。
-const BAKE_SAMPLE_STRIDE: usize = 8;
+/// 容差 2 的含义：复用带来的最大偏差是 2/255（乘亮度后更小），肉眼不可见；
+/// 笔画与背景的跳变是几十到上百，一定超过它 → 立刻重算并更换锚点，字形不受
+/// 影响。星夜壁纸带噪点时锚点几乎逐像素更换，等于逐像素精算（85% 下整屏
+/// 烘焙 ~24ms，旧的全覆盖是 ~15ms）—— 这是为正确性付的钱。
+const BAKE_RUN_TOLERANCE: u32 = 2;
 /// 启用降采样的最小行宽（px）。
 const BAKE_SAMPLE_MIN_W: usize = 128;
 /// 启用降采样的最小矩形面积（px）。
 const BAKE_SAMPLE_MIN_AREA: i32 = 20_000;
 
+/// 与锚点逐通道差都 ≤ [`BAKE_RUN_TOLERANCE`] 视为同色（可复用查表结果）。
+#[inline(always)]
+fn near_color(a: u32, b: u32) -> bool {
+    let diff = |shift: u32| -> u32 {
+        (((a >> shift) & 0xFF) as i32 - ((b >> shift) & 0xFF) as i32).unsigned_abs()
+    };
+    diff(16) <= BAKE_RUN_TOLERANCE && diff(8) <= BAKE_RUN_TOLERANCE && diff(0) <= BAKE_RUN_TOLERANCE
+}
+
+/// 单个像素按亮度表映射（三通道查表 + 重组）。
+#[inline(always)]
+fn lut_color(lut: *const u32, p: u32) -> u32 {
+    unsafe {
+        (*lut.add(((p >> 16) & 0xFF) as usize) << 16)
+            | (*lut.add(((p >> 8) & 0xFF) as usize) << 8)
+            | *lut.add((p & 0xFF) as usize)
+    }
+}
+
 /// 把 `src` 缓冲的 `r` 矩形像素逐行拷到 `dst`（越界裁剪），并在同一次
 /// 读-改-写里施加屏幕亮度 —— 这是 canvas（原始像素）→ back（烘焙域）的
 /// 唯一通道，也是整套亮度模型的施加点。
 ///
-/// `level >= 100` 时退化为整行 `memcpy`（最常见路径零额外成本）；大矩形
-/// 走 [`BAKE_SAMPLE_STRIDE`] 的水平降采样，把 TCG 下 518400 px × 3 次查表
-/// 的 ~118ms/帧 压到 ~15ms。
+/// `level >= 100` 时退化为整行 `memcpy`（最常见路径零额外成本）；大矩形按
+/// **容差游程**复用查表结果（见 [`BAKE_RUN_TOLERANCE`]），把 TCG 下 518400 px
+/// × 3 次查表的 ~118ms/帧 压到 ~15ms（带文字的画面 ~24ms，见 8.12）。
 fn copy_rect_pixels(src: *mut u32, dst: *mut u32, r: Rect, width: usize) {
     unsafe {
         let sw = C.width as i32;
@@ -1002,31 +1025,27 @@ fn copy_rect_pixels(src: *mut u32, dst: *mut u32, r: Rect, width: usize) {
             return;
         }
         let lut = brightness_lut(level);
-        let sample = row_w >= BAKE_SAMPLE_MIN_W && (y1 - y0) * row_w as i32 >= BAKE_SAMPLE_MIN_AREA;
+        let run = row_w >= BAKE_SAMPLE_MIN_W && (y1 - y0) * row_w as i32 >= BAKE_SAMPLE_MIN_AREA;
         for y in y0..y1 {
             let s = src.add(y as usize * width + x0 as usize);
             let d = dst.add(y as usize * width + x0 as usize);
-            if sample {
-                let mut x = 0usize;
-                while x < row_w {
+            if run {
+                // 游程：只有离锚点足够近才沿用上一次的查表结果。遇到笔画/边缘
+                // 立刻重算，字形与图标不会被整段覆盖。
+                let mut anchor = *s;
+                let mut c = lut_color(lut, anchor);
+                *d = c;
+                for x in 1..row_w {
                     let p = *s.add(x);
-                    let rr = *lut.add(((p >> 16) & 0xFF) as usize);
-                    let gg = *lut.add(((p >> 8) & 0xFF) as usize);
-                    let bb = *lut.add((p & 0xFF) as usize);
-                    let c = (rr << 16) | (gg << 8) | bb;
-                    let n = (row_w - x).min(BAKE_SAMPLE_STRIDE);
-                    for k in 0..n {
-                        *d.add(x + k) = c;
+                    if !near_color(p, anchor) {
+                        anchor = p;
+                        c = lut_color(lut, p);
                     }
-                    x += n;
+                    *d.add(x) = c;
                 }
             } else {
                 for x in 0..row_w {
-                    let p = *s.add(x);
-                    let rr = *lut.add(((p >> 16) & 0xFF) as usize);
-                    let gg = *lut.add(((p >> 8) & 0xFF) as usize);
-                    let bb = *lut.add((p & 0xFF) as usize);
-                    *d.add(x) = (rr << 16) | (gg << 8) | bb;
+                    *d.add(x) = lut_color(lut, *s.add(x));
                 }
             }
         }
