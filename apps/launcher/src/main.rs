@@ -4344,6 +4344,112 @@ fn draw_page() {
     }
 }
 
+/// 翻页/拖动期间页内容占据的竖直条带 `[top, bottom)`。
+///
+/// 网格顶边到页码点底边：状态栏在其上、Dock 与导航栏在其下。`layout_page`
+/// 保证所有图标/小组件落在 `grid_y() .. grid_y()+rows*CELL_H` 之内，
+/// 页码点在 `dock_y()-24`，所以这条带子完整覆盖「会随翻页变化的一切像素」。
+fn page_strip() -> (i32, i32) {
+    let top = (grid_y() - 10).max(STATUS_H);
+    let bottom = (dock_y() - 15).min(display_h() as i32);
+    (top, bottom.max(top))
+}
+
+/// 翻页条带重绘是否可用（纯桌面上的翻页/拖动专用）。
+///
+/// 翻页动画里屏幕上下两端完全不变：状态栏、Dock、导航栏一个像素都不动。
+/// 整屏重画却每帧都重画它们，其中导航栏要逐像素读底做毛玻璃，实测 27~29ms
+/// ——占翻页帧 render 的六成。这里把翻页帧收窄成「只重画页所在条带」。
+///
+/// 任何覆盖层或跨条带的动态元素都退回整屏重画，保证这些场景的行为与改前
+/// 逐像素一致：文件夹、最近任务、控制中心、编辑模式、通话/健康横幅、
+/// 音量条、Toast、壁纸交叉淡化、涟漪（半径可能出界）、应用飞行转场。
+fn page_strip_only_ok() -> bool {
+    unsafe {
+        let now = now_us();
+        if MOTION.phase != Phase::Idle
+            || BOOT_ACTIVE
+            || DRAG_ACTIVE
+            || FOLDER_PHASE != FolderPhase::Closed
+            || RENAME_OPEN
+            || RECENTS_OPEN
+            || EDIT_MODE
+            || EDIT_MENU
+            || EDIT_SHEET != 0
+            || CALL_BANNER != 0
+            || HEALTH_BANNER == 1
+            || banner_anim_active()
+            || wallpaper_fade_active()
+            || control_center::cc_visible()
+            || vol_hud_active(now)
+            || TOAST_UNTIL > now
+        {
+            return false;
+        }
+        if RIPPLE_ACTIVE {
+            // 涟漪是叠在页上的临时元素：整圈都在条带内才能安全地随条带重绘，
+            // 否则条带外的那半圈会残留。
+            let (top, bottom) = page_strip();
+            let r = 54;
+            if RIPPLE_Y - r < top || RIPPLE_Y + r >= bottom {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// 翻页条带重绘：只重画页条带的壁纸底与页内容，条带外原样保留。
+fn draw_page_strip() {
+    let (top, bottom) = page_strip();
+    // 冷瓦片预热：第一次滑向某页时，那页的小组件从没在静止位置画过，
+    // 动画期又一直只露出半块（快照条件不成立），于是整段动画每帧重绘
+    // （实测 4 个小组件 × ~25ms/帧）。这里在动画帧开头补拍一张：先铺回
+    // 壁纸底（保证玻璃糊的是壁纸而不是上一帧滑动的像素）、在静止位置画
+    // 一遍并顺手快照、再铺回壁纸把它擦掉 —— 屏幕上不会看到它，但之后
+    // 整段动画都只贴图。每帧最多预热一个，避免首帧突然多出上百毫秒。
+    prewarm_widget_tile();
+    draw_background_rect(0, top, display_w() as u32, (bottom - top) as u32);
+    draw_page();
+    if unsafe { RIPPLE_ACTIVE } {
+        draw_ripple();
+    }
+}
+
+/// 给一个「还没有瓦片」的小组件补拍贴图（在静止位置画一次再擦掉）。
+/// 返回是否做了预热。见 `draw_page_strip` 的说明。
+fn prewarm_widget_tile() -> bool {
+    unsafe {
+        let cols = GRID_COLS;
+        // 拍的是「静止位置」那张：这里的 x 就是静止 x，偏移必须归零，
+        // 否则 capture 用 x - PAGE_DRAW_SHIFT（上一帧滑动后的偏移）当键，
+        // 拍出来的瓦片键对不上静止位置，下一帧仍判定为冷 —— 实测每帧都
+        // 在预热（18 帧 18 次），等于什么都没省。draw_page_at 随后会重设。
+        PAGE_DRAW_SHIFT = 0;
+        let mut placed = [PlacedItem::zero(); MAX_PAGE_ITEMS];
+        for p in 0..page_count() {
+            let n = layout_page(&PAGES[p], cols, &mut placed);
+            for i in 0..n {
+                let item = placed[i];
+                let kind = match item.kind {
+                    ItemKind::Widget(k) => k,
+                    _ => continue,
+                };
+                let (px, py, pw, ph) = item_rect(&item, cols);
+                if pw <= 0 || ph <= 0 || widget_tile_ready(kind, px, py, pw, ph) {
+                    continue;
+                }
+                let (wc, hc) = item_size(item.kind);
+                draw_background_rect(px, py, pw as u32, ph as u32);
+                draw_widget(kind, px, py, pw, ph, wc, hc);
+                draw_background_rect(px, py, pw as u32, ph as u32);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// 绘制某一页的内容（items 整体水平偏移 `offset` 像素）。
 /// 翻页动画期间相邻页各按 ±屏宽 排布；整页出屏时直接跳过。
 /// 逐像素绘制经 put_pixel 边界剪裁，部分可见的图标/小组件无需特殊处理。
@@ -4803,8 +4909,34 @@ fn widget_glass_slot(kind: WidgetKind) -> usize {
 // 那一帧五个小组件的玻璃全 Miss，会多出 150ms 的收尾卡顿）。
 static mut WGT_TILE_BUF: [[u32; WG_CACHE_W * WG_CACHE_H]; 5] =
     [[0; WG_CACHE_W * WG_CACHE_H]; 5];
-static mut WGT_TILE_KEY: [((u32, u32, u32), bool, i32, i32, i32, i32, u32); 5] =
+static mut WGT_TILE_KEY: [WgtTileKey; 5] =
     [((u32::MAX, u32::MAX, u32::MAX), false, 0, 0, 0, 0, 0); 5];
+
+/// 小组件贴图的键：`(调色板, 深色主题, 静止位置 x, y, w, h, 秒)`。
+///
+/// x 用**静止位置**（翻页时整页被偏移，减掉偏移后键恒定）；秒进键是因为
+/// 时钟小组件有秒针。类型别名只是为了在四处使用时不必重复写元组。
+type WgtTileKey = ((u32, u32, u32), bool, i32, i32, i32, i32, u32);
+
+fn wgt_tile_key(rest_x: i32, y: i32, w: i32, h: i32) -> WgtTileKey {
+    (
+        unsafe { wallpaper_colors() },
+        unsafe { THEME_DARK },
+        rest_x,
+        y,
+        w,
+        h,
+        (unsafe { wall_us() } / 1_000_000) as u32,
+    )
+}
+
+/// 这个小组件在静止位置 `(x, y, w, h)` 上是否已有可用贴图。
+fn widget_tile_ready(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32) -> bool {
+    unsafe {
+        let slot = widget_glass_slot(kind);
+        WGT_TILE_KEY[slot] == wgt_tile_key(x, y, w, h)
+    }
+}
 
 /// 动画期尝试用整块贴图顶替重绘；命中并贴好返回 true。
 fn widget_tile_blit(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32) -> bool {
@@ -4818,17 +4950,7 @@ fn widget_tile_blit(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32) -> bool {
             return false;
         }
         let slot = widget_glass_slot(kind);
-        let secs = (wall_us() / 1_000_000) as u32;
-        let key = (
-            wallpaper_colors(),
-            THEME_DARK,
-            x - PAGE_DRAW_SHIFT,
-            y,
-            w,
-            h,
-            secs,
-        );
-        if WGT_TILE_KEY[slot] != key {
+        if WGT_TILE_KEY[slot] != wgt_tile_key(x - PAGE_DRAW_SHIFT, y, w, h) {
             return false;
         }
         let wu = w as usize;
@@ -4857,36 +4979,51 @@ fn widget_tile_blit(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32) -> bool {
 }
 
 /// 刚画完一帧小组件后把它的整块像素存进贴图槽。
+///
+/// **静止帧也存**：翻页/拖动可能在第一帧就把整页推离原位（快速甩动），
+/// 那时小组件 X 已经出屏、快照条件不成立，瓦片永远建不起来 —— 整段动画
+/// 退化成每帧重绘（实测拖动期 page=57ms，其中 26/12 帧次未命中）。
+/// 静止帧小组件必然整块在屏内，顺手存一份（一次 ~0.1ms 的拷贝），
+/// 之后任何一帧动画都直接有瓦片可贴。
 fn widget_tile_capture(kind: WidgetKind, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
-        if !(PAGE_ANIM || PAGE_DRAG)
-            || w <= 0
+        let slot = widget_glass_slot(kind);
+        let rest_x = x - PAGE_DRAW_SHIFT;
+        if w <= 0
             || h <= 0
             || w as usize > WG_CACHE_W
             || h as usize > WG_CACHE_H
-            || x < 0
-            || y < 0
-            || x + w > display_w() as i32
-            || y + h > display_h() as i32
         {
             return;
         }
-        let slot = widget_glass_slot(kind);
+        if x < 0 || y < 0 || x + w > display_w() as i32 || y + h > display_h() as i32 {
+            // 出屏（翻页滑到一半）拍不全。若只是「秒」变了、几何没变，
+            // 把秒记下来让瓦片继续可用 —— 否则这一秒过后整段动画都判定
+            // 键不匹配，退化成每帧重绘。像素沿用上一次整块：动画期画面
+            // 本就在滑动，秒针停在原处肉眼看不出来；动画结束的静止帧
+            // 会重新拍一张（那时小组件必然整块在屏内）。
+            let key = wgt_tile_key(rest_x, y, w, h);
+            let mut stored = WGT_TILE_KEY[slot];
+            if stored.0 == key.0
+                && stored.1 == key.1
+                && stored.2 == key.2
+                && stored.3 == key.3
+                && stored.4 == key.4
+                && stored.5 == key.5
+            {
+                stored.6 = key.6;
+                WGT_TILE_KEY[slot] = stored;
+            }
+            return;
+        }
+        let key = wgt_tile_key(rest_x, y, w, h);
         let wu = w as usize;
         for row in 0..h as usize {
             let src = (y as usize + row) * display_w() + x as usize;
             let dst = row * wu;
             WGT_TILE_BUF[slot][dst..dst + wu].copy_from_slice(&BACK_BUF[src..src + wu]);
         }
-        WGT_TILE_KEY[slot] = (
-            wallpaper_colors(),
-            THEME_DARK,
-            x - PAGE_DRAW_SHIFT,
-            y,
-            w,
-            h,
-            (wall_us() / 1_000_000) as u32,
-        );
+        WGT_TILE_KEY[slot] = key;
     }
 }
 
@@ -7225,7 +7362,13 @@ fn render_frame() {
                 if app_life::app_active() {
                     return;
                 }
-                draw_desktop_full();
+                // 翻页/拖动：页内容只影响网格那一条竖直带，状态栏/Dock/导航栏
+                // 整段跳过（导航栏毛玻璃每帧 ~28ms，是翻页帧最大的固定开销）。
+                if (PAGE_ANIM || PAGE_DRAG) && page_strip_only_ok() {
+                    draw_page_strip();
+                } else {
+                    draw_desktop_full();
+                }
             }
         }
         // 注意：光标不画进 BACK_BUF —— 以 overlay 直接绘制在显存 FB 上
