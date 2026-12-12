@@ -56,6 +56,18 @@ mod timer {
     }
 }
 
+mod process {
+    /// 宿主测试桩：单进程语义，恒以 root(0:0) 运行——与内核 init 进程一致，
+    /// 使 fs_simple 写入 inode 时的属主字段可预期（见 c3c78e5 起 fs_simple
+    /// 用 crate::process::current_{uid,gid} 填 I_UID/I_GID）。
+    pub fn current_uid() -> u32 {
+        0
+    }
+    pub fn current_gid() -> u32 {
+        0
+    }
+}
+
 const MAJOR: u32 = 3;
 
 fn uart_send_str(s: &str) {
