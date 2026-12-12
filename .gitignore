@@ -8,6 +8,9 @@ target/
 *.img
 # kunxcore 编译时通过 include_bytes! 内嵌 rootfs 镜像，必须入库
 !kunxcore/ramdisk.img
+# 同理：main.rs 内嵌 KOS 对象存储卷（4MB，`make kosdisk` 生成），
+# 不入库会导致干净检出下 kunxcore 编不过（CI 曾因此红）
+!kunxcore/kosdisk.img
 kunxos.dtb
 
 # Local tooling / agent backup
