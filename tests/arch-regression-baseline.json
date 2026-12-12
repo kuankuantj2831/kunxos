@@ -1,0 +1,25 @@
+{
+  "arch_machine": "riscv64",
+  "caps": [
+    "atomic",
+    "cbo",
+    "fence.i",
+    "fpu",
+    "self-timer",
+    "user-time",
+    "vector"
+  ],
+  "sstc_direct": true,
+  "fb_ready": true,
+  "desktop_ready": true,
+  "boot_s": 0.4,
+  "frame_avg_us": 6468,
+  "smp_harts": 0,
+  "panic_count": 0,
+  "booted": true,
+  "hello_exit": 0,
+  "hello_output": true,
+  "probe_exit": 0,
+  "probe_syscall_pass": true,
+  "probe_fail": false
+}

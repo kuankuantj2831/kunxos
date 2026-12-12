@@ -223,3 +223,50 @@ TTBR0 页表、GICv2 中断路由、PSCI 通道选择一整套，属独立里程
 2. **L2-d 启动链**要不要本轮一起做？它决定「第二个 target 能编」还是「能启」。
    建议本轮只到「能编」，启动链放进独立里程碑——因为它会动 `_start` 和链接脚本，
    风险与 L1/L2 其余部分不在一个量级。
+
+---
+
+## 7. 回归期发现（既有缺陷，非本次改动引入）
+
+两条都是写回归脚本时撞出来的，都用改动前的基线内核（`8db45a3`）复核过，
+**基线表现相同**，因此不计入本次改动的回归判据。
+
+### 7.1 `-smp ≥ 2` 整机静默：启动核假定为 hart 0
+
+`kunxcore/src/main.rs` 的 `_start` 里：
+
+```asm
+_start:
+    csrw sscratch, zero
+    bnez a0, park        # ← 假定 boot hart 的 hartid 恒为 0
+```
+
+而 QEMU `-smp 4` 时 OpenSBI 给的 `a0`（hartid）是 **2**（可从串口
+`Boot HART ID : 2` 直接看到）。于是所有 hart 都跳进 `park`，等一个永远不会
+置位的 `SCHED_READY`，串口一行内核输出都没有——看起来像内核根本没加载。
+
+- 对照：基线内核 `-smp 4` 同样零输出，`-smp 1` 正常。
+- 影响：目前只以单核启动（Makefile 与回归均不传 `-smp`），所以没有暴露。
+- 修法（属 §3.3 启动链，不在本轮）：不按 `a0 == 0` 判启动核，改为
+  「第一个抢到原子票据的 hart 跑主流程，其余 park」，或读 DTB
+  `/chosen` 的启动核；同时 `park` 的唤醒条件要能处理「启动核不是 hart 0」。
+
+### 7.2 `smoke_test.py` 的失败是镜像问题，不是内核问题
+
+`--kernel` 指向仓库内 `kunxcore/ramdisk.img` 时，`run /bin/hello` 无输出；
+但用脚本自带的 `build_kernel()` 构建隔离镜像时，hello 打印 `HELLO-FROM-APP`、
+`probe` 的 `[syscall-test] 通过` 与 `退出码=0` **全部正常**。
+
+结论：内核用户态路径没问题，是仓库里那个 ramdisk 停留在 11-14、缺后加应用。
+建议 `smoke_test.py` 缺省走 `build_kernel()`，或把 ramdisk 生成纳入 `make` 的
+前置依赖，避免「加载失败」被误读成内核回归。
+
+### 7.3 回归判据本身
+
+`tests/scripts/arch_regression.py`（基线 `tests/arch-regression-baseline.json`）
+覆盖两条路径共 15 项，是这几天的守门人：
+
+```sh
+python tests/scripts/arch_regression.py            # 与基线比对
+python tests/scripts/arch_regression.py --record   # 重采基线（确认变更是预期的）
+```
