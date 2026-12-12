@@ -1,0 +1,19 @@
+[package]
+name = "kunxarch"
+version = "0.1.0"
+edition = "2021"
+
+# 本 crate 不依赖任何其它 crate：架构层位于依赖图最底层，
+# 向上（kunxcore / kunxinit / 服务）只能被依赖，不得反向依赖。
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[lints.rust]
+unused_unsafe = "allow"
+unsafe_op_in_unsafe_fn = "allow"
