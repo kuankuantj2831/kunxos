@@ -30,7 +30,6 @@
 //! 实时保障：audiod 先 ioctl RT_BOOST 把自身提升到调度器 Realtime 类，
 //! 保证 10ms 混音周期的调度抖动最小化。
 
-use core::arch::asm;
 
 use crate::sched_cfs::PriorityClass;
 
@@ -225,10 +224,10 @@ fn stats_avg(sum: u64, n: u64) -> u64 {
 
 /// 屏蔽 IRQ（保护环形缓冲与补充路径的共享状态）。
 fn irq_mask() {
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
 }
 fn irq_unmask() {
-    unsafe { asm!("csrsi sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_enable() };
 }
 
 /// 补充：把软件环形缓冲的数据推给硬件；不足一块时以静音填充保持连续。

@@ -4,7 +4,6 @@
 //! Queue and DMA storage live for the entire boot, including after a timeout.
 //! No caller stack is exposed to DMA. No optional GPU/virtqueue features used.
 
-use core::arch::asm;
 use core::ptr::{copy_nonoverlapping, read_volatile, write_bytes, write_volatile};
 use crate::{allocator, timer};
 use crate::net_virtio::MmioDev;
@@ -30,25 +29,24 @@ static mut FAILURES: u32 = 0;
 
 // All queue operations are bounded and serialized with local interrupts masked.
 // KunxOS currently runs its compositor on one hart (SMP is experimental).
-struct IrqGuard(usize);
+struct IrqGuard(u64);
 impl IrqGuard {
     fn new() -> Self {
-        let saved: usize;
-        unsafe { asm!("csrrci {}, sstatus, 2", out(reg) saved, options(nostack)); }
-        Self(saved)
+        // 保存进入前的屏蔽状态并关中断；Drop 时原样写回（RAII 配对，
+        // 嵌套 guard 不会提前放行中断——原先按 `& 2` 判断再 csrsi 的写法
+        // 在内层 drop 时会把外层仍需保持的屏蔽态放掉）。
+        Self(kunxarch::cpu::irq_save())
     }
 }
 impl Drop for IrqGuard {
     fn drop(&mut self) {
-        if self.0 & 2 != 0 {
-            unsafe { asm!("csrsi sstatus, 2", options(nostack)); }
-        }
+        kunxarch::cpu::irq_restore(self.0);
     }
 }
 
 unsafe fn r32(off: usize) -> u32 { read_volatile((BASE + off) as *const u32) }
 unsafe fn w32(off: usize, value: u32) { write_volatile((BASE + off) as *mut u32, value); }
-fn barrier() { unsafe { asm!("fence iorw, iorw", options(nostack)); } }
+fn barrier() { kunxarch::cpu::fence_io(); }
 
 unsafe fn failed(reason: &str) -> bool {
     READY = false;

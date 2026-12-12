@@ -823,7 +823,7 @@ unsafe fn ensure_l2(l1_entry: &mut u64) -> Option<usize> {
         // 大页 → 表拆分必须在 TLB 中体现：该 1GB 范围此前若按大页被访问过，
         // 陈旧大页项仍会命中（大页项不细分属性）。对全 VA 失效（拆分是罕见
         // 粗粒度操作，全冲刷成本可接受），随后 barrier 保证观测顺序。
-        asm!("fence rw, rw");
+        kunxarch::cpu::fence();
         asm!("sfence.vma");
         Some(t)
     }
@@ -855,7 +855,7 @@ unsafe fn ensure_l3(l2_entry: &mut u64) -> Option<usize> {
         // 大页 → 表拆分需让 TLB 失效：该 2MB 范围此前若按大页被访问过，
         // 陈旧大页项会掩盖新表的属性（如把用户页当成内核 only 大页）。
         // 对全 VA 失效（拆分是粗粒度罕见操作，全冲刷成本可接受）。
-        asm!("fence rw, rw");
+        kunxarch::cpu::fence();
         asm!("sfence.vma");
         Some(t)
     }
@@ -875,7 +875,7 @@ pub fn map_page_in(root: usize, vaddr: usize, paddr: usize, flags: MapFlags) -> 
     }
     // RISC-V 可能缓存无效 PTE（如 PROT_NONE 恢复），必须按 VA 刷。
     unsafe {
-        asm!("fence rw, rw");
+        kunxarch::cpu::fence();
         asm!("sfence.vma {}, zero", in(reg) vaddr as u64);
     }
     true
@@ -889,7 +889,7 @@ pub fn map_page_in(root: usize, vaddr: usize, paddr: usize, flags: MapFlags) -> 
 #[inline]
 pub fn flush_tlb_all() {
     unsafe {
-        asm!("fence rw, rw");
+        kunxarch::cpu::fence();
         asm!("sfence.vma zero, zero");
     }
 }
@@ -989,7 +989,7 @@ pub fn unmap_page_in(root: usize, vaddr: usize) {    let l1_idx = (vaddr >> 30) 
         (*l3_ptr).entries[l3_idx] = 0;
 
         // TLB 维护：使该虚拟地址的条目失效
-        asm!("fence rw, rw");
+        kunxarch::cpu::fence();
         asm!("sfence.vma {}, zero", in(reg) vaddr as u64);
     }
 }

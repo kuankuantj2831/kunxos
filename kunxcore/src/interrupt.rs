@@ -318,7 +318,7 @@ fn read_causes() -> (u64, u64, u64) {
     unsafe {
         asm!("csrr {}, scause", out(reg) cause);
         asm!("csrr {}, stval", out(reg) tval);
-        asm!("csrr {}, sstatus", out(reg) status);
+        status = kunxarch::cpu::irq_state();
     }
     (cause, tval, status)
 }
@@ -373,7 +373,7 @@ pub extern "C" fn trap_dispatch(frame: *mut TrapFrame) {
                 (*frame).elr += 4;
                 // 恢复 IRQ（syscall 处理可被抢占：长调用/阻塞语义）；
                 // trap_return 恢复现场前会重新屏蔽
-                asm!("csrsi sstatus, 2");
+                kunxarch::cpu::irq_enable();
             }
             crate::syscall_table::syscall_dispatch(frame);
         }

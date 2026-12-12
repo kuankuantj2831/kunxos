@@ -25,7 +25,6 @@
 //! 环结构采用与 virtio-net 相同的单页布局（desc@0，avail@1024，used@1156，
 //! 64 项）。设备 DMA 读描述符与 PCM 数据缓冲，恒等映射下虚拟地址即物理地址。
 
-use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::allocator;
@@ -207,11 +206,11 @@ fn r8(off: usize) -> u8 {
 
 #[inline]
 fn mb() {
-    unsafe { asm!("fence rw, rw") }
+    unsafe { kunxarch::cpu::fence() }
 }
 #[inline]
 fn dsb() {
-    unsafe { asm!("fence iorw, iorw") }
+    unsafe { kunxarch::cpu::fence_io() }
 }
 
 /// 按缓存行清洗数据缓存到内存，使设备 DMA 可读到。
@@ -220,10 +219,10 @@ unsafe fn dcache_clean(va: usize, len: usize) {
     let mut a = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while a < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         a += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 /// 按缓存行作废数据缓存，使后续读取直接取内存（设备写入的数据可见）。
@@ -232,10 +231,10 @@ unsafe fn dcache_invalidate(va: usize, len: usize) {
     let mut a = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while a < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         a += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 // ==================== 环访问辅助 ====================
@@ -764,29 +763,26 @@ pub fn submit(data: &[u8]) -> i32 {
         // （irq_handler → reclaim → hw_consumed → refill → submit）。中断处理
         // 中途重开 SIE 会允许嵌套中断，reclaim 与嵌套 IRQ 重入 TX 环撕裂
         // TX_USED_SEEN/TX_FREE_HEAD，音频流可能永久停摆。
-        let saved: u64;
-        core::arch::asm!("csrr {}, sstatus", out(reg) saved);
-        core::arch::asm!("csrci sstatus, 2");
-        if TX_INFLIGHT >= TX_SLOTS {
-            core::arch::asm!("csrw sstatus, {}", in(reg) saved);
+        let saved = kunxarch::cpu::irq_save();if TX_INFLIGHT >= TX_SLOTS {
+            kunxarch::cpu::irq_restore(saved);
             return -1;
         }
         let h = alloc_desc(&mut TX_FREE_HEAD, TX_RING);
         if h == 0xFFFF {
-            core::arch::asm!("csrw sstatus, {}", in(reg) saved);
+            kunxarch::cpu::irq_restore(saved);
             return -1;
         }
         let d = alloc_desc(&mut TX_FREE_HEAD, TX_RING);
         if d == 0xFFFF {
             free_desc(&mut TX_FREE_HEAD, TX_RING, h);
-            core::arch::asm!("csrw sstatus, {}", in(reg) saved);
+            kunxarch::cpu::irq_restore(saved);
             return -1;
         }
         let s = alloc_desc(&mut TX_FREE_HEAD, TX_RING);
         if s == 0xFFFF {
             free_desc(&mut TX_FREE_HEAD, TX_RING, d);
             free_desc(&mut TX_FREE_HEAD, TX_RING, h);
-            core::arch::asm!("csrw sstatus, {}", in(reg) saved);
+            kunxarch::cpu::irq_restore(saved);
             return -1;
         }
         let buf = allocator::alloc_page();
@@ -796,7 +792,7 @@ pub fn submit(data: &[u8]) -> i32 {
                 free_desc(&mut TX_FREE_HEAD, TX_RING, s);
                 free_desc(&mut TX_FREE_HEAD, TX_RING, d);
 free_desc(&mut TX_FREE_HEAD, TX_RING, h as u16);
-                core::arch::asm!("csrw sstatus, {}", in(reg) saved);
+                kunxarch::cpu::irq_restore(saved);
                 return -1;
             }
         };
@@ -835,7 +831,7 @@ free_desc(&mut TX_FREE_HEAD, TX_RING, h as u16);
         TX_INFLIGHT += 1;
         dsb();
         w32(REG_QUEUE_NOTIFY, 2); // kick tx 队列
-        core::arch::asm!("csrw sstatus, {}", in(reg) saved);
+        kunxarch::cpu::irq_restore(saved);
         0
     }
 }

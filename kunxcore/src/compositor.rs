@@ -9,7 +9,6 @@
 
 #![allow(static_mut_refs)]
 
-use core::arch::asm;
 use core::ptr::{copy_nonoverlapping, null_mut};
 
 use crate::gpu_simple;
@@ -25,14 +24,11 @@ unsafe fn irq_save() -> u64 {
     // 保存 DAIF 后屏蔽 IRQ：调用方可能来自 IRQ 上下文（anim::frame_tick →
     // apply → set_scale/move_window），无条件 daifclr 会在中断处理器中途
     // 重新开中断 → 嵌套中断 → 栈/状态破坏（跳转垃圾地址）。
-    let d: u64;
-    asm!("csrr {}, sstatus", out(reg) d);
-    asm!("csrci sstatus, 2");
-    d
+    let d = kunxarch::cpu::irq_save();d
 }
 
 unsafe fn irq_restore(saved: u64) {
-    asm!("csrw sstatus, {}", in(reg) saved);
+    kunxarch::cpu::irq_restore(saved);
 }
 
 /// 最大窗口（图层）数。

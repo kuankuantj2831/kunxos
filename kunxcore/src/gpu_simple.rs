@@ -14,7 +14,6 @@
 
 #![allow(static_mut_refs)]
 
-use core::arch::asm;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 
 use crate::allocator;
@@ -53,7 +52,7 @@ pub fn scanout_stats() -> (u32, u32) {
 // The compositor serializes presentation. Retain a surface until its binding changes.
 unsafe fn bind_scanout(pa: usize, damage: Option<crate::virtio_gpu_protocol::Damage>) {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
     if BACKEND.load(Ordering::Relaxed) == 2 {
         if let Some(changed) = crate::virtio_gpu::present(pa, WIDTH, HEIGHT, damage) {
             if changed { RECONFIGURATIONS.fetch_add(1, Ordering::Relaxed); }
@@ -247,7 +246,7 @@ unsafe fn fwcfg_dma(key: u16, buf_pa: usize, len: usize, write: bool) -> bool {
     DMA.length = (len as u32).to_be();
     DMA.address = (buf_pa as u64).to_be();
     // 保证 QEMU DMA 能看到写入的结构
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 
     // 触发传输：把 DMA 结构的物理地址（大端）写入 DMA 寄存器
     let dma_pa = addr_of!(DMA) as usize;
@@ -263,7 +262,7 @@ unsafe fn fwcfg_dma(key: u16, buf_pa: usize, len: usize, write: bool) -> bool {
             return false; // 超时（约数百 ms）
         }
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
     read_volatile(&DMA.control) == 0
 }
 
@@ -344,12 +343,12 @@ fn clean_dcache(va: usize, len: usize) {
     let end = (va + len + 63) & !63usize;
     while a < end {
         unsafe {
-            asm!("fence iorw, iorw");
+            kunxarch::cpu::fence_io();
         }
         a += 64;
     }
     unsafe {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
     }
 }
 

@@ -76,7 +76,7 @@ pub fn init() {
         vm::build_identity_map(text_start, data_start);
 
         // 页表写入对页表遍历可见后切换地址空间
-        asm!("fence rw, rw");
+        kunxarch::cpu::fence();
         write_satp(vm::kernel_root_addr() as u64);
 
         // TLB 维护：全量失效（satp 切换后清除可能的陈旧项）

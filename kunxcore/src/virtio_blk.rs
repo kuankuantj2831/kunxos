@@ -11,7 +11,6 @@
 //!   ```
 //! 三个链式描述符分别指向头（设备读）、数据（按方向）与状态（设备写）。
 
-use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::allocator;
@@ -200,12 +199,12 @@ fn w32(off: usize, v: u32) {
 
 #[inline]
 fn mb() {
-    unsafe { asm!("fence rw, rw") }
+    unsafe { kunxarch::cpu::fence() }
 }
 
 #[inline]
 fn dsb() {
-    unsafe { asm!("fence iorw, iorw") }
+    unsafe { kunxarch::cpu::fence_io() }
 }
 
 /// 按缓存行清洗数据缓存，使设备 DMA 可读到。
@@ -214,10 +213,10 @@ unsafe fn dcache_clean(va: usize, len: usize) {
     let mut a = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while a < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         a += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 /// 按缓存行作废数据缓存，使设备写入的数据可见。
@@ -226,10 +225,10 @@ unsafe fn dcache_invalidate(va: usize, len: usize) {
     let mut a = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while a < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         a += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 // ==================== 环访问辅助 ====================

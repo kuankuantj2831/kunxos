@@ -11,7 +11,6 @@
 //! 中断：virtio 产生 IRQ 时表示 used ring 更新，中断处理仅做环回收（搬包到
 //! 软件队列），协议处理在 `net_stack::poll` 中进行（避免在中断上下文做复杂逻辑）。
 
-use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::allocator;
@@ -166,13 +165,13 @@ fn r8(off: usize) -> u8 {
 /// 全内存屏障（普通内存写对设备可见前使用）。
 #[inline]
 fn mb() {
-    unsafe { asm!("fence rw, rw") }
+    unsafe { kunxarch::cpu::fence() }
 }
 
 /// 数据同步屏障（写 MMIO 通知寄存器前使用）。
 #[inline]
 fn dsb() {
-    unsafe { asm!("fence iorw, iorw") }
+    unsafe { kunxarch::cpu::fence_io() }
 }
 
 /// 按缓存行（64B）清洗数据缓存到内存，使设备 DMA 可读到。
@@ -183,10 +182,10 @@ unsafe fn dcache_clean(va: usize, len: usize) {
     let mut a = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while a < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         a += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 /// 按缓存行作废数据缓存，使后续读取直接取内存（设备写入的数据可见）。
@@ -195,10 +194,10 @@ unsafe fn dcache_invalidate(va: usize, len: usize) {
     let mut a = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while a < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         a += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 // ==================== 环访问辅助 ====================
@@ -370,9 +369,9 @@ unsafe fn drain_impl() {
 
 /// 进程上下文调用的回收入口（屏蔽 IRQ 保护共享状态）。
 pub fn drain() {
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     unsafe { drain_impl() };
-    unsafe { asm!("csrsi sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_enable() };
 }
 
 /// 中断处理入口（此时 IRQ 已被硬件屏蔽）。
@@ -586,10 +585,10 @@ pub fn send(pkt: &[u8]) -> i32 {
     unsafe {
         // 屏蔽 IRQ：与中断内 drain_impl 的 TX 回收（kfree/tx_free_desc）互斥，
         // 避免 slab 空闲链表与 TX_FREE_HEAD 被并发改写。
-        asm!("csrci sstatus, 2");
+        kunxarch::cpu::irq_disable();
         let idx = tx_alloc_desc();
         if idx == 0xFFFF {
-            asm!("csrsi sstatus, 2");
+            kunxarch::cpu::irq_enable();
             return -1;
         }
         // legacy virtio-net 在每个报文前需 10 字节 virtio_net_hdr（全零）
@@ -598,7 +597,7 @@ pub fn send(pkt: &[u8]) -> i32 {
         if buf.is_null() {
             // 分配失败：归还描述符后返回（不发送）
             tx_free_desc(idx);
-            asm!("csrsi sstatus, 2");
+            kunxarch::cpu::irq_enable();
             return -1;
         }
         let buf = buf as usize;
@@ -623,7 +622,7 @@ pub fn send(pkt: &[u8]) -> i32 {
 
         dsb();
         w32(REG_QUEUE_NOTIFY, 1); // kick TX 队列
-        asm!("csrsi sstatus, 2");
+        kunxarch::cpu::irq_enable();
         0
     }
 }
@@ -631,7 +630,7 @@ pub fn send(pkt: &[u8]) -> i32 {
 /// 从软件接收队列取一帧到 `buf`，返回帧长；队列空返回 `None`。
 pub fn recv_into(buf: &mut [u8]) -> Option<usize> {
     unsafe {
-        asm!("csrci sstatus, 2");
+        kunxarch::cpu::irq_disable();
         let r = if RX_POOL_COUNT > 0 {
             let slot = RX_POOL_HEAD;
             let n = RX_POOL_LEN[slot].min(buf.len());
@@ -642,7 +641,7 @@ pub fn recv_into(buf: &mut [u8]) -> Option<usize> {
         } else {
             None
         };
-        asm!("csrsi sstatus, 2");
+        kunxarch::cpu::irq_enable();
         r
     }
 }
@@ -700,10 +699,7 @@ pub fn cache_line_diag() -> CacheLineDiag {
         return d;
     }
     unsafe {
-        let saved: u64;
-        asm!("csrr {}, sstatus", out(reg) saved);
-        asm!("csrci sstatus, 2");
-        d.rx_ring = RX_RING;
+        let saved = kunxarch::cpu::irq_save();d.rx_ring = RX_RING;
         d.tx_ring = TX_RING;
         // avail 占 [AVAIL_OFF, AVAIL_OFF+6+2*Q)，used 从 USED_OFF 起；
         // 二者共享行 ⟺ USED_OFF 不在 64B 边界上（avail 恰结束于 USED_OFF）。
@@ -727,7 +723,7 @@ pub fn cache_line_diag() -> CacheLineDiag {
                 }
             }
         }
-        asm!("csrw sstatus, {}", in(reg) saved);
+        kunxarch::cpu::irq_restore(saved);
     }
     d
 }

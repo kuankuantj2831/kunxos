@@ -15,7 +15,7 @@
 //! 子线程首次被调度时从 `fork_child_resume` 入口恢复现场、置 x0 = 0 并
 //! 返回 `fork()` 的调用点 —— 从而获得“父返回 pid、子返回 0”的标准语义。
 
-use core::arch::{asm, global_asm};
+use core::arch::global_asm;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::allocator;
@@ -644,7 +644,7 @@ fn create_child_process(
 #[no_mangle]
 extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i32 {
     // 屏蔽 IRQ，保护栈拷贝与任务表写入的临界区
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     let t0 = timer::now_us();
     // mode: 0 = fork（复制地址空间），1 = vfork（借用 + 父阻塞）
     let is_vfork = mode == 1;
@@ -659,7 +659,7 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i3
     // 子进程内核栈：分配失败（OOM）时本次 fork 明确失败（此前 panic，
     // fork/clone 风暴可打挂内核）。
     let Some(child_stack_top) = sched_cfs::alloc_stack() else {
-        unsafe { asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
         crate::uart_send_str("[fork] 子进程栈分配失败（OOM）\n");
         return -12; // -ENOMEM
     };
@@ -712,7 +712,7 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i3
                     allocator::free_page(child_stack_base + p * crate::allocator::PAGE_SIZE);
                 }
             }
-            unsafe { asm!("csrsi sstatus, 2") };
+            unsafe { kunxarch::cpu::irq_enable() };
             return -1;
         }
         // [诊断] 记录每次 fork 子进程的恢复现场，用于核对 PC=0 残余故障是否
@@ -742,7 +742,7 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i3
                 allocator::free_page(child_stack_base + p * crate::allocator::PAGE_SIZE);
             }
         }
-        unsafe { asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
         return -1;
     }
 
@@ -758,7 +758,7 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i3
                 allocator::free_page(child_stack_base + p * crate::allocator::PAGE_SIZE);
             }
         }
-        unsafe { asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
         return -1;
     }
     // 根页表 OOM：物理内存可被用户 brk/文件 mmap 耗尽后 fork 触发，必须
@@ -778,7 +778,7 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i3
                     }
                 }
                 proc_claim_release(pid);
-                unsafe { asm!("csrsi sstatus, 2") };
+                unsafe { kunxarch::cpu::irq_enable() };
                 return -1;
             }
         }
@@ -795,7 +795,7 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i3
     // 切走，而刚插入的子进程带 3s 启动 deadline，会把父进程饿到它第一次 I/O
     // 阻塞为止（实测 store 启动时父进程被饿 60~90ms，vfork 的等待退化成调度
     // 抖动）。屏蔽态里插队列 + 立刻 block_current 是 wait4 一直在用的路径。
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     if child_pid == u32::MAX {
         // 子进程创建失败：回收已复制的子地址空间（用户数据页 + 私有页表
         // 结构）与子栈——此前漏释放，一次失败就泄漏整个地址空间。
@@ -813,7 +813,7 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i3
             }
         }
         proc_claim_release(pid);
-        unsafe { asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
         return -1;
     }
     // 子进程继承父进程的 ELF 运行时信息（ASLR 栈基址/初始 sp/堆基址）：
@@ -909,12 +909,12 @@ extern "C" fn fork_parent(saved_sp: usize, trap_frame: usize, mode: usize) -> i3
             }
         }
         proc_claim_release(child_pid);
-        unsafe { asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
         return -1;
     }
 
     proc_claim_release(child_pid);
-    unsafe { asm!("csrsi sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_enable() };
 
     if is_vfork {
         // ---- vfork：父进程在这里阻塞，直到子进程 execve 或退出 ----
@@ -1583,7 +1583,7 @@ fn reap(pid: u32) -> Option<i32> {
             return None; // 他核正在分配/回收此槽位：wait 循环稍后重试
         }
         let saved = crate::sched_cfs::read_daif();
-        core::arch::asm!("csrci sstatus, 2");
+        kunxarch::cpu::irq_disable();
         if PROCESSES[pid as usize].state != ProcessState::Zombie {
             crate::sched_cfs::write_daif(saved);
             proc_claim_release(pid);
@@ -1614,7 +1614,7 @@ fn reap(pid: u32) -> Option<i32> {
         // 并放弃（wait 循环重试），只返回退出码。
         if crate::sched_cfs::has_live_tasks(pid) {
             let saved2 = crate::sched_cfs::read_daif();
-            core::arch::asm!("csrci sstatus, 2");
+            kunxarch::cpu::irq_disable();
             PROCESSES[pid as usize].state = ProcessState::Zombie;
             crate::sched_cfs::write_daif(saved2);
             proc_claim_release(pid);
@@ -1685,7 +1685,7 @@ fn adopt_orphans(pid: u32) {
 /// 当前进程退出（唤醒等待者，回收当前线程，不再返回）。
 pub fn exit(code: i32) -> ! {
     // 屏蔽 IRQ，保证「终止兄弟线程 → 标记僵尸 → 唤醒等待者 → 切走」整个过程原子。
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     let pid = current_pid();
     unsafe {
         let ttbr: u64;
@@ -1914,7 +1914,7 @@ pub fn wait(pid: i32) -> (i32, i32) {
             // 子进程 exit 的 wake_pid 只唤醒 Blocked 任务（此时父进程是 Ready）
             // → 父进程随后阻塞且再无人唤醒。把检查到阻塞包进 IRQ 屏蔽窗口。
             let saved = unsafe { sched_cfs::read_daif() };
-            unsafe { core::arch::asm!("csrci sstatus, 2") };
+            unsafe { kunxarch::cpu::irq_disable() };
             let mut zombie2 = None;
             unsafe {
                 for i in 0..MAX_PROC {
@@ -1950,7 +1950,7 @@ pub fn wait(pid: i32) -> (i32, i32) {
             //（此时父进程是 Ready）→ 父进程随后阻塞且再无人唤醒。
             // 把「状态检查 + 登记 + 阻塞」包进 IRQ 屏蔽窗口。
             let saved = unsafe { sched_cfs::read_daif() };
-            unsafe { core::arch::asm!("csrci sstatus, 2") };
+            unsafe { kunxarch::cpu::irq_disable() };
             let action = unsafe {
                 let p = &mut PROCESSES[pid as usize];
                 if p.state == ProcessState::Free {
@@ -2115,7 +2115,7 @@ pub fn sig_table_copy(parent: u32, child: u32) {
 pub fn signal_clear(pid: u32, sig: u32) {
     if (pid as usize) < MAX_PROC && (sig as usize) < 64 {
         let saved = unsafe { sched_cfs::read_daif() };
-        unsafe { core::arch::asm!("csrci sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_disable() };
         unsafe {
             PROCESSES[pid as usize].signals &= !(1u64 << sig);
         }
@@ -2128,7 +2128,7 @@ pub fn signal_send(pid: u32, sig: u32) {
         return;
     }
     let saved = unsafe { sched_cfs::read_daif() };
-    unsafe { core::arch::asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     unsafe {
         PROCESSES[pid as usize].signals |= 1u64 << sig;
     }

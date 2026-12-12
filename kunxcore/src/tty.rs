@@ -20,7 +20,6 @@
 //! - 会话容量：`MAX_TTY` 个槽位；初始范围单终端（会话 0 常用且内核 Shell
 //!   绑定于其上），多终端（会话 1..N）经 `/dev/ptmx` 预留。
 
-use core::arch::asm;
 
 /// 会话槽位数量（/dev/tty1..ttyN；tty0 为 UART 保留）。
 pub const MAX_TTY: usize = 4;
@@ -70,14 +69,11 @@ static mut SESSIONS: [Session; MAX_TTY] = [EMPTY_SESSION; MAX_TTY];
 
 /// 屏蔽 IRQ（镜像可能来自中断被压栈的打印路径；环形操作需原子）。
 unsafe fn irq_save() -> u64 {
-    let d: u64;
-    asm!("csrr {}, sstatus", out(reg) d);
-    asm!("csrci sstatus, 2");
-    d
+    let d = kunxarch::cpu::irq_save();d
 }
 
 unsafe fn irq_restore(d: u64) {
-    asm!("csrw sstatus, {}", in(reg) d);
+    kunxarch::cpu::irq_restore(d);
 }
 
 fn minor_to_idx(minor: u32) -> usize {

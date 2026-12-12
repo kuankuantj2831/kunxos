@@ -14,7 +14,6 @@
 //! 曲线与参数的具体数值与来源见 `docs/animations.md`。用户态 launcher 内的运动库
 //! 按同一规范实现（apps/launcher/src/main.rs "运动/动画" 一节）。
 
-use core::arch::asm;
 
 use crate::compositor;
 use crate::timer;
@@ -26,14 +25,11 @@ use crate::timer;
 /// 半初始化的 `Anim`。保存 DAIF 后屏蔽（与 `compositor::irq_save` 同款），
 /// 调用方可能本身就在 IRQ 上下文，恢复式写回避免嵌套中断。
 unsafe fn irq_save() -> u64 {
-    let d: u64;
-    asm!("csrr {}, sstatus", out(reg) d);
-    asm!("csrci sstatus, 2");
-    d
+    let d = kunxarch::cpu::irq_save();d
 }
 
 unsafe fn irq_restore(saved: u64) {
-    asm!("csrw sstatus, {}", in(reg) saved);
+    kunxarch::cpu::irq_restore(saved);
 }
 // ==================== 缓动曲线 ====================
 
@@ -633,7 +629,7 @@ fn report_frame_stats() {
         // FRAME_STATS，可被抢占的读-清零会把新样本抹掉或跨窗口混算。
         // UART 打印（毫秒级忙等）留在可中断上下文。
         let saved = crate::sched_cfs::read_daif();
-        core::arch::asm!("csrci sstatus, 2");
+        kunxarch::cpu::irq_disable();
         let s = &mut FRAME_STATS;
         let n = s.count.min(STAT_WINDOW);
         let mut buf = [0u64; STAT_WINDOW];
@@ -1016,13 +1012,13 @@ pub fn perf_test() {
         let start = timer::now_us();
         let deadline = start + 1_000_000;
         unsafe {
-            asm!("csrsi sstatus, 2");
+            kunxarch::cpu::irq_enable();
         }
         while active() && timer::now_us() < deadline {
             core::hint::spin_loop();
         }
         unsafe {
-            asm!("csrci sstatus, 2");
+            kunxarch::cpu::irq_disable();
         }
         let frames = frames_presented();
         uart(" [anim-perf] 300ms 动画内定时器驱动帧数：");

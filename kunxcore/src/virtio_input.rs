@@ -6,7 +6,6 @@
 //! `/dev/input/event0`，与 UART 触摸事件共享同一事件流，用户态可同时处理
 //! 触摸、键盘与鼠标。
 
-use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::allocator;
@@ -91,32 +90,32 @@ unsafe fn w32(idx: usize, off: usize, value: u32) {
 
 #[inline]
 fn mb() {
-    unsafe { asm!("fence rw, rw") }
+    unsafe { kunxarch::cpu::fence() }
 }
 
 #[inline]
 fn dsb() {
-    unsafe { asm!("fence iorw, iorw") }
+    unsafe { kunxarch::cpu::fence_io() }
 }
 
 unsafe fn dcache_clean(va: usize, len: usize) {
     let mut addr = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while addr < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         addr += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 unsafe fn dcache_invalidate(va: usize, len: usize) {
     let mut addr = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while addr < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         addr += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 #[inline]

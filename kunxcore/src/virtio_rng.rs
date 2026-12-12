@@ -6,7 +6,6 @@
 //! 注册为字符设备主设备号 10，`/dev/urandom` / `/dev/random` 两个节点都指向
 //! 同一个熵源（演示系统不做阻塞熵池区分）。
 
-use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -85,11 +84,11 @@ fn w32(off: usize, v: u32) {
 
 #[inline]
 fn mb() {
-    unsafe { asm!("fence rw, rw") }
+    unsafe { kunxarch::cpu::fence() }
 }
 #[inline]
 fn dsb() {
-    unsafe { asm!("fence iorw, iorw") }
+    unsafe { kunxarch::cpu::fence_io() }
 }
 
 /// 按缓存行清洗数据缓存，使设备 DMA 可读到。
@@ -98,10 +97,10 @@ unsafe fn dcache_clean(va: usize, len: usize) {
     let mut a = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while a < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         a += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 /// 按缓存行作废数据缓存，使设备写入的数据可见。
@@ -110,10 +109,10 @@ unsafe fn dcache_invalidate(va: usize, len: usize) {
     let mut a = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while a < end {
-        asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         a += 64;
     }
-    asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 // ==================== 环访问 ====================

@@ -14,7 +14,6 @@
 //! 返回指针之前，释放可 O(1) 反推基址与页数。
 
 use crate::allocator::{self, PAGE_SIZE};
-use core::arch::asm;
 
 /// 大小分级（字节）
 pub const CLASS_SIZES: [usize; 9] = [8, 16, 32, 64, 128, 256, 512, 1024, 2048];
@@ -38,14 +37,11 @@ static mut PAGE_TAG: [u16; MAX_PAGES] = [0; MAX_PAGES];
 
 /// 保存 DAIF 并屏蔽 IRQ（嵌套安全：恢复的是调用前的完整 DAIF 值）。
 unsafe fn irq_save() -> u64 {
-    let d: u64;
-    asm!("csrr {}, sstatus", out(reg) d);
-    asm!("csrci sstatus, 2");
-    d
+    let d = kunxarch::cpu::irq_save();d
 }
 
 unsafe fn irq_restore(saved: u64) {
-    asm!("csrw sstatus, {}", in(reg) saved);
+    kunxarch::cpu::irq_restore(saved);
 }
 
 /// 单个 slab 的描述。

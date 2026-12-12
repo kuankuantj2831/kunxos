@@ -99,12 +99,7 @@ static BLK_LOCKED: AtomicU64 = AtomicU64::new(0);
 /// 取块设备锁（屏蔽本核 IRQ 并自旋直至获得；同核可重入）。
 /// 返回进入前的 DAIF，调用方须以该值调用 [`blk_unlock`]。
 fn blk_lock() -> u64 {
-    let saved: u64;
-    unsafe {
-        core::arch::asm!("csrr {}, sstatus", out(reg) saved);
-        core::arch::asm!("csrci sstatus, 2");
-    }
-    let cpu = crate::smp::cpu_id() as u64;
+    let saved = kunxarch::cpu::irq_save();let cpu = crate::smp::cpu_id() as u64;
     loop {
         let w = BLK_LOCKED.load(Ordering::Acquire);
         if w == 0 {
@@ -132,7 +127,7 @@ fn blk_unlock(saved: u64) {
     } else {
         BLK_LOCKED.store(0, Ordering::Release);
     }
-    unsafe { core::arch::asm!("csrw sstatus, {}", in(reg) saved) };
+    unsafe { kunxarch::cpu::irq_restore(saved) };
 }
 
 /// 分区名缓冲（注册分区时格式化 "sda3" 之类名字，返回 &'static str）。

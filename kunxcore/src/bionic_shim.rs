@@ -12,7 +12,7 @@
 //! 说明：本内核为单地址空间 EL0 模型（用户页表继承内核恒等映射），陷入 EL1 时
 //! TTBR0_EL1 仍是用户页表，因此这里可经物理地址/用户地址直接读写用户内存。
 
-use core::arch::{asm, global_asm};
+use core::arch::global_asm;
 
 use crate::allocator;
 use crate::process;
@@ -97,7 +97,7 @@ pub fn futex_wait(addr: usize, val: u32, deadline: Option<u64>) -> i32 {
     let tid = sched_cfs::current_tid();
     let pid = sched_cfs::current_pid();
     let saved = unsafe { sched_cfs::read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     // 登记等待项（IRQ 屏蔽下进行）
     let mut slot = None;
     unsafe {
@@ -156,7 +156,7 @@ pub fn futex_wake(addr: usize, n: u32) -> i32 {
     // 表操作全程屏蔽 IRQ：futex_wait 在屏蔽窗口内写表，此处（及 requeue/
     // cleanup）若在 IRQ 使能下读写，tick 抢占会撕裂「查表 → 清槽 → 唤醒」
     let saved = unsafe { sched_cfs::read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     unsafe {
         for i in 0..MAX_FUTEX_WAITERS {
             if woken >= n {
@@ -182,7 +182,7 @@ pub fn futex_wake(addr: usize, n: u32) -> i32 {
 /// 由 `sched_cfs::kill_pid`（进程退出/终止统一清理路径）调用。
 pub fn futex_cleanup_tid(tid: u32) {
     let saved = unsafe { sched_cfs::read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     unsafe {
         for w in FUTEX_WAITERS.iter_mut() {
             if w.used && w.tid == tid {
@@ -199,7 +199,7 @@ pub fn futex_requeue(addr: usize, n: u32, addr2: usize) -> i32 {
     let mut woken = 0u32;
     let cur_pid = sched_cfs::current_pid();
     let saved = unsafe { sched_cfs::read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     unsafe {
         for i in 0..MAX_FUTEX_WAITERS {
             let w = FUTEX_WAITERS[i];
@@ -307,7 +307,7 @@ extern "C" fn clone_parent(
     child_tidptr: usize,
 ) -> u32 {
     // 屏蔽 IRQ，保护栈拷贝与任务表写入的临界区
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
 
     let (stack_base, stack_top) = sched_cfs::current_stack();
     let stack_size = stack_top - stack_base;
@@ -316,7 +316,7 @@ extern "C" fn clone_parent(
     // 子线程内核栈布局与父线程完全一致，拷贝区之下仍有 ~256KB 可用栈。
     // 子栈分配失败（OOM）：clone 明确失败（此前 panic，clone 风暴可打挂内核）。
     let Some(child_stack_top) = sched_cfs::alloc_stack() else {
-        unsafe { asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
         crate::uart_send_str("[clone] 子线程栈分配失败 (OOM)\n");
         return u32::MAX;
     };
@@ -353,7 +353,7 @@ extern "C" fn clone_parent(
                 crate::allocator::free_page(child_stack_base + p * crate::allocator::PAGE_SIZE);
             }
         }
-        unsafe { asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
         return u32::MAX;
     }
 
@@ -379,7 +379,7 @@ extern "C" fn clone_parent(
         for p in 0..pages {
             crate::allocator::free_page(child_stack_base + p * crate::allocator::PAGE_SIZE);
         }
-        unsafe { asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
         return u32::MAX;
     }
 
@@ -405,7 +405,7 @@ extern "C" fn clone_parent(
         crate::mmu::uaccess_end();
     }
 
-    unsafe { asm!("csrsi sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_enable() };
     tid
 }
 

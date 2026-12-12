@@ -12,7 +12,6 @@
 //! - 扇区大小固定 512；每簇扇区数取自 BPB（须为 2 的幂）。
 
 use crate::blkdev::{self, SECTOR_SIZE};
-use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// FAT 链结束标记（>= 0x0FFFFFF8 均视为结束）。
@@ -107,9 +106,7 @@ static mut NEXT_FREE: [u32; MAX_VOLUMES] = [2; MAX_VOLUMES];
     /// 取 FAT32 全局锁（屏蔽本核 IRQ 并自旋直至获得；可重入）。返回进入前的
     /// DAIF，调用方须以同一值调用 [`fat_unlock`]。
     fn fat_lock() -> u64 {
-        let saved: u64;
-        unsafe { asm!("csrr {}, sstatus", out(reg) saved) };
-        unsafe { asm!("csrci sstatus, 2") };
+        let saved = kunxarch::cpu::irq_save();
         let cpu = crate::smp::cpu_id();
         loop {
             let w = FAT_LOCKED.load(Ordering::Acquire);
@@ -146,7 +143,7 @@ static mut NEXT_FREE: [u32; MAX_VOLUMES] = [2; MAX_VOLUMES];
                 break;
             }
         }
-        unsafe { asm!("csrw sstatus, {}", in(reg) saved) };
+        unsafe { kunxarch::cpu::irq_restore(saved) };
     }
 
 // ==================== 小端辅助 ====================

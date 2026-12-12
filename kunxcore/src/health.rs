@@ -59,14 +59,12 @@ fn copy_str(dst: &mut [u8], s: &str) {
 
 // IRQ 屏蔽窗口（各模块私有同款实现；S 态 mie 位）
 unsafe fn irq_save() -> u64 {
-    let mut m: u64;
-    unsafe { core::arch::asm!("csrrc {}, sstatus, 2", out(reg) m) };
-    m
+    kunxarch::cpu::irq_save()
 }
 
 unsafe fn irq_restore(saved: u64) {
     if saved & 2 != 0 {
-        unsafe { core::arch::asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
     }
 }
 

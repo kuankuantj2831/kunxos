@@ -436,7 +436,7 @@ fn read_elr() -> u64 {
 }
 fn read_spsr() -> u64 {
     let v: u64;
-    unsafe { asm!("csrr {}, sstatus", out(reg) v) };
+    v = kunxarch::cpu::irq_state();
     v
 }
 
@@ -935,7 +935,7 @@ pub extern "C" fn gdb_debug_entry(frame: *mut u64) -> u32 {
 /// GDB 断点入口（内核上下文）：保存现场并进入 GDB 循环；`c` 后恢复
 /// x0-x30 并返回调用方。sp/pc/cpsr 的写不生效（内核上下文无异常返回路径）。
 pub fn gdb_break() {
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     snapshot_kernel();
     crate::uart_send_str("[gdb] 断点，等待 GDB...\n");
     let mut regs = RegSet::from_snap();
@@ -946,7 +946,7 @@ pub fn gdb_break() {
         }
     }
     crate::uart_send_str("[gdb] 继续运行\n");
-    unsafe { asm!("csrsi sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_enable() };
     restore_gprs();
 }
 

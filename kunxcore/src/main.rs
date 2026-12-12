@@ -494,9 +494,7 @@ static mut KMSG_LEN: usize = 0;
 /// 把字符写入内核消息缓冲（环形覆盖最旧内容）。调用方无需关心 IRQ 状态。
 pub fn kmsg_put(c: u8) {
     // 保存/恢复 DAIF：可从 IRQ 处理、系统调用、panic 等任意上下文调用
-    let saved: u64;
-    unsafe { asm!("csrr {}, sstatus", out(reg) saved) };
-    unsafe { asm!("csrci sstatus, 2") };
+    let saved = kunxarch::cpu::irq_save();
     unsafe {
         let i = (KMSG_HEAD + KMSG_LEN) % KMSG_BUF_SIZE;
         KMSG_BUF[i] = c;
@@ -506,12 +504,7 @@ pub fn kmsg_put(c: u8) {
             KMSG_LEN += 1;
         }
     }
-    unsafe {
-        asm!(
-            "csrw sstatus, {}",
-            in(reg) saved,
-        );
-    }
+    kunxarch::cpu::irq_restore(saved);
 }
 
 /// 把内核消息缓冲内容（按时间顺序）拷贝到 `out`，返回实际字节数。
@@ -609,7 +602,7 @@ pub(crate) fn uart_rx_pending() -> bool {
 ///
 /// 返回 `None` 表示当前无待读字节。
 pub(crate) fn uart_try_read_char() -> Option<u8> {
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     let c = unsafe {
         if UART_RX_COUNT == 0 {
             None
@@ -620,18 +613,18 @@ pub(crate) fn uart_try_read_char() -> Option<u8> {
             Some(b)
         }
     };
-    unsafe { asm!("csrsi sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_enable() };
     c
 }
 
 /// 读取并清零 UART 溢出丢弃计数（供 shell 提示用户输入被丢弃）。
 pub(crate) fn uart_take_dropped() -> usize {
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     let d = unsafe { UART_RX_DROPPED };
     unsafe {
         UART_RX_DROPPED = 0;
     }
-    unsafe { asm!("csrsi sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_enable() };
     d
 }
 
@@ -681,7 +674,7 @@ pub(crate) unsafe fn enable_irq() {
     // PLIC 源的中断从不陷入（定时器经 SBI stimecmp 侥幸可用，掩盖了缺陷）。
     // 注意 STIE 是 bit5（0x20），不是 bit6（0x40 = VS 定时器）。
     asm!("csrsi sie, 0x222");
-    asm!("csrsi sstatus, 2");
+    kunxarch::cpu::irq_enable();
 }
 
 /// 等待中断
@@ -2421,7 +2414,7 @@ impl Write for UartWriter {
 /// 栈回溯前 64 字 + 返回地址扫描，便于定位 kmalloc OOM 等 panic 的调用链。
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     uart_send_str("PANIC: ");
     let mut writer = UartWriter;
     // 格式化 panic 信息（含位置与消息）
@@ -2744,7 +2737,7 @@ pub extern "C" fn irq_fault_contain(
 extern "C" fn sync_exception_handler() -> ! {
     // 防递归：入口屏蔽 IRQ 并记录首次故障，避免 panic 处理自身再次
     // 触发异常（用户栈区 sp 等损坏状态会无限递归刷屏）
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     static mut FIRST: bool = true;
     if unsafe { !FIRST } {
         let esr = unsafe { read_scause() };

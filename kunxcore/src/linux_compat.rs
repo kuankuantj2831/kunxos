@@ -791,7 +791,7 @@ fn sys_kunx_fault_inject(f: &mut TrapFrame) -> i64 {
                 "预期 5 秒内系统自动重启",
             );
             unsafe {
-                core::arch::asm!("csrci sstatus, 2", options(nostack));
+                kunxarch::cpu::irq_disable();
             }
             loop {
                 unsafe { core::arch::asm!("wfi", options(nostack)) };
@@ -3357,14 +3357,11 @@ static ENTROPY_LOCK: AtomicBool = AtomicBool::new(false);
 
 /// 保存 sstatus 并屏蔽 S 态 IRQ（与 heap.rs 同款；嵌套安全——恢复完整值）。
 unsafe fn ent_irq_save() -> u64 {
-    let d: u64;
-    core::arch::asm!("csrr {}, sstatus", out(reg) d);
-    core::arch::asm!("csrci sstatus, 2");
-    d
+    let d = kunxarch::cpu::irq_save();d
 }
 
 unsafe fn ent_irq_restore(saved: u64) {
-    core::arch::asm!("csrw sstatus, {}", in(reg) saved);
+    kunxarch::cpu::irq_restore(saved);
 }
 
 /// 抢熵池锁（返回调用前的 sstatus，供 [`ent_unlock`] 恢复）。

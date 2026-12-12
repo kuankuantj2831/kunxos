@@ -12,7 +12,6 @@
 //! 与 `KMSG_BUF`（原始字节环形，捕获一切控制台输出）互补：KMSG_BUF 保留
 //! 启动过程全部输出；本模块提供带级别/标签/时间戳的结构化视图。
 
-use core::arch::asm;
 use core::fmt::Write;
 
 /// 日志级别（Linux kernel 语义）。
@@ -75,9 +74,7 @@ static mut READ_CURSOR: usize = 0;
 
 /// 写入一条日志记录（IRQ 安全：保存/恢复 DAIF，可从任意上下文调用）。
 pub fn log_write(level: u8, tag: &str, msg: &str) {
-    let saved: u64;
-    unsafe { asm!("csrr {}, sstatus", out(reg) saved) };
-    unsafe { asm!("csrci sstatus, 2") };
+    let saved = kunxarch::cpu::irq_save();
     unsafe {
         let idx = (HEAD + COUNT) % LOG_CAP;
         let rec = &mut RING[idx];
@@ -100,7 +97,7 @@ pub fn log_write(level: u8, tag: &str, msg: &str) {
         }
     }
     unsafe {
-        asm!("csrw sstatus, {}", in(reg) saved);
+        kunxarch::cpu::irq_restore(saved);
     }
 }
 

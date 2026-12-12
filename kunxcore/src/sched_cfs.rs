@@ -12,7 +12,7 @@
 //! 旧的轮转调度器在 IRQ 处理过程中切换上下文，却不保存/恢复 ELR/SPSR，导致
 //! `eret` 返回到错误的任务。此处把它们纳入任务上下文，保证抢占式切换正确。
 
-use core::arch::{asm, global_asm};
+use core::arch::global_asm;
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -316,7 +316,7 @@ pub fn rename_task(tid: u32, name: &str) {
     // 任务上下文取调度锁前必须先关本核中断：IRQ 上下文的 wake_irq /
     // set_tid_deadline 会自旋等 SCHED_LOCK，若持锁者被 IRQ 打断，唯一
     // 能放锁的任务无法继续运行 → 中断处理在锁上永久自旋（整机冻结）。
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     unsafe {
         let slot = &mut NAME_ARENA[tid as usize];
@@ -600,7 +600,7 @@ pub fn set_tid_deadline(tid: u32, deadline_us: u64) {
         return;
     }
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     unsafe {
         if TASKS[t].state != TaskState::Empty && TASKS[t].state != TaskState::Exited {
@@ -757,7 +757,7 @@ fn idle_loop(cpu: usize) -> ! {
         // 恢复点可能带着关中断状态（故障陷阱屏蔽了 SIE，TaskContext 不
         // 保存 sstatus）——不重开则本核定时器不再陷入，心跳停跳会被互监
         // 看门狗误判为楔死而整机复位。每轮循环一次 csrsi，开销可忽略。
-        unsafe { core::arch::asm!("csrsi sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_enable() };
         let t0 = timer::now_us();
         crate::power::enter_wfi(cpu as u32);
         unsafe { wfi() };
@@ -850,7 +850,7 @@ pub fn spawn(
     // 自旋 → 被中断的 spawn 永远无法释放锁 → 单核硬死锁（audio ioctl 等路径
     // 在 IRQ 使能下调用本函数）。保存-恢复 DAIF，与 set_current_nice 同模式。
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     // 先取槽位再分配栈：槽位不足时不浪费物理页
     sched_lock();
     let Some(tid) = alloc_tid() else { sched_unlock(); unsafe { write_daif(saved) }; return u32::MAX };
@@ -891,7 +891,7 @@ pub fn insert(
     // ★ 同 spawn：调度锁必须在 IRQ 屏蔽下获取（防 tick 自旋死锁）；
     // 且 fork_parent 在 IRQ 屏蔽临界区内调用本函数，保持调用方 IRQ 状态。
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     let Some(tid) = alloc_tid() else { sched_unlock(); unsafe { write_daif(saved) }; return u32::MAX };
     unsafe {
@@ -1102,7 +1102,7 @@ pub fn set_current_nice(nice: i32) {
     // tick 抢锁会自旋死锁。保存-恢复 DAIF（read_daif/write_daif 可嵌套，
     // 调用方已屏蔽时不会错误重开中断）。
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     if let Some(cur) = current_idx() {
         unsafe {
@@ -1129,7 +1129,7 @@ pub fn current_class() -> PriorityClass {
 pub fn set_current_class(class: PriorityClass) {
     // 同 `set_current_nice`：调度锁须在 IRQ 屏蔽下获取（syscall 上下文 IRQ 使能）
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     if let Some(cur) = current_idx() {
         unsafe {
@@ -1292,7 +1292,7 @@ pub fn sleep_until(deadline_us: u64) {
     let saved_daif = unsafe { read_daif() };
     let tid = current_tid();
     let mut registered = false;
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     unsafe {
         for s in SLEEPERS.iter_mut() {
@@ -1429,15 +1429,13 @@ pub fn resched_if_needed() {
 /// 读取当前 DAIF 值。
 #[inline]
 pub unsafe fn read_daif() -> u64 {
-    let d: u64;
-    asm!("csrr {}, sstatus", out(reg) d);
-    d
+    kunxarch::cpu::irq_state()
 }
 
 /// 写回 DAIF（恢复中断状态）。
 #[inline]
 pub unsafe fn write_daif(d: u64) {
-    asm!("csrw sstatus, {}", in(reg) d);
+    kunxarch::cpu::irq_restore(d);
 }
 
 /// 主动让出 CPU（累加一个时间片的 vruntime 后再切换，保证公平轮转）。
@@ -1447,7 +1445,7 @@ pub unsafe fn write_daif(d: u64) {
 #[inline(never)]
 pub fn yield_now() {
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     let cpu = current_cpu();
     sched_lock();
     let cur = unsafe { CURRENT[cpu] };
@@ -1497,7 +1495,7 @@ pub fn yield_now() {
 #[inline(never)]
 pub fn block_current() {
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     let cpu = current_cpu();
     sched_lock();
     let cur = unsafe { CURRENT[cpu] };
@@ -1543,7 +1541,7 @@ pub fn block_current() {
 #[inline(never)]
 pub fn stop_current() {
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     let cpu = current_cpu();
     sched_lock();
     let cur = unsafe { CURRENT[cpu] };
@@ -1576,7 +1574,7 @@ pub fn stop_current() {
 pub fn cont_pid(pid: u32) {
     // 调度锁须在 IRQ 屏蔽下获取（sys_kill → syscall 上下文 IRQ 使能）。
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     unsafe {
         for i in 0..MAX_TASKS {
@@ -1600,7 +1598,7 @@ pub fn set_pid_nice(pid: u32, nice: i32) {
     }
     // 调度锁须在 IRQ 屏蔽下获取（sys_setpriority → syscall 上下文 IRQ 使能）。
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     unsafe {
         for i in 0..MAX_TASKS {
@@ -1627,7 +1625,7 @@ pub fn set_task_cpu_cap(pid: u32, cap: u16) -> i32 {
     let mut found = false;
     // 调度锁须在 IRQ 屏蔽下获取（SYS_KUNX_PM_* → syscall 上下文 IRQ 使能）
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     unsafe {
         for i in 0..MAX_TASKS {
@@ -1653,7 +1651,7 @@ pub fn task_cpu_cap(pid: u32) -> u16 {
     }
     // 同 set_task_cpu_cap：调度锁须在 IRQ 屏蔽下获取
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     let cap = unsafe {
         let mut found = 100u16;
@@ -1691,7 +1689,7 @@ pub fn wake(tid: u32) {
         // 保存-恢复 DAIF（而非无条件 daifclr）：从屏蔽中断的上下文调用时
         // 不得在返回后错误重开中断（与 wake_pid 同源）。
         let saved = unsafe { read_daif() };
-        unsafe { asm!("csrci sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_disable() };
         sched_lock();
         unsafe {
             let woke = TASKS[tid as usize].state == TaskState::Blocked;
@@ -1749,7 +1747,7 @@ pub fn wake_pid(pid: u32) {
     // IRQ 可能是使能的，持锁期间定时器 tick 抢锁会自旋死锁。保存-恢复 DAIF，
     // 调用方已屏蔽时不会错误重开中断。
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     unsafe {
         for i in 0..MAX_TASKS {
@@ -1776,7 +1774,7 @@ pub fn wake_pid(pid: u32) {
 pub fn kill_pid(pid: u32) {
     // 调度锁须在 IRQ 屏蔽下获取（sys_kill / process::exit 路径）。
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     unsafe {
         for i in 0..MAX_TASKS {
@@ -1818,7 +1816,7 @@ pub fn kill_pid(pid: u32) {
 pub fn kill_siblings_of(pid: u32) {
     // 调度锁须在 IRQ 屏蔽下获取（与 kill_pid 同模式）。
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     let cur = unsafe { CURRENT[current_cpu()] };
     unsafe {
@@ -1858,7 +1856,7 @@ pub fn kill_siblings_of(pid: u32) {
     let deadline = crate::timer::now_us() + 1_000_000;
     loop {
         let saved2 = unsafe { read_daif() };
-        unsafe { asm!("csrci sstatus, 2") };
+        unsafe { kunxarch::cpu::irq_disable() };
         sched_lock();
         let busy = unsafe {
             (0..MAX_TASKS).any(|i| {
@@ -1888,7 +1886,7 @@ pub fn kill_siblings_of(pid: u32) {
 /// 内部屏蔽 IRQ 并持调度锁保护任务表。
 pub fn reap_pid(pid: u32) {
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     unsafe {
         // ★ 护栏：该进程仍有存活任务（Running/Ready/Blocked/Stopped，含
@@ -1931,7 +1929,7 @@ pub fn reap_pid(pid: u32) {
 /// 先释放其页表 = 他核任务 use-after-free。
 pub fn has_live_tasks(pid: u32) -> bool {
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     let mut live = false;
     unsafe {
@@ -1955,7 +1953,7 @@ pub fn has_live_tasks(pid: u32) -> bool {
 pub fn process_stopped(pid: u32) -> bool {
     // 同 wake_pid：调度锁须在 IRQ 屏蔽下获取
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     let mut stopped = false;
     unsafe {
@@ -1978,7 +1976,7 @@ pub fn is_blocked(tid: u32) -> bool {
         return false;
     }
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     sched_lock();
     let r = unsafe { TASKS[tid as usize].state == TaskState::Blocked };
     sched_unlock();
@@ -1992,7 +1990,7 @@ pub fn is_blocked(tid: u32) -> bool {
 /// Exited，不再返回。
 #[inline(never)]
 pub fn exit_current() -> ! {
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     let cpu = current_cpu();
     sched_lock();
     let cur = unsafe { CURRENT[cpu] };
@@ -2029,7 +2027,7 @@ pub fn exit_current() -> ! {
 /// 良性的：两方都走 `exit()`，kill_pid/置 Zombie/唤醒等待者均幂等。
 pub fn exit_thread_current() -> bool {
     let saved = unsafe { read_daif() };
-    unsafe { asm!("csrci sstatus, 2") };
+    unsafe { kunxarch::cpu::irq_disable() };
     let cpu = current_cpu();
     sched_lock();
     let cur = unsafe { CURRENT[cpu] };

@@ -8,7 +8,6 @@
 //!     `0xAA 0x00 0x00 0x00 0x00 0x00`  触摸抬起
 //! - 多点触摸：单点跑通，多点（`ABS_MT_*`）为骨架。
 
-use core::arch::asm;
 
 use crate::compositor;
 use crate::devfs;
@@ -81,15 +80,12 @@ const WAITERS: usize = 4;
 /// 屏蔽 IRQ 并返回原 DAIF 值（供 `irq_restore` 恢复，避免无条件开中断
 /// 破坏嵌套屏蔽上下文 —— 若调用方已处于屏蔽态，`daifclr` 会提前开中断）。
 unsafe fn irq_save() -> u64 {
-    let d: u64;
-    asm!("csrr {}, sstatus", out(reg) d);
-    asm!("csrci sstatus, 2");
-    d
+    let d = kunxarch::cpu::irq_save();d
 }
 
 /// 恢复调用前的 DAIF 状态。
 unsafe fn irq_restore(saved: u64) {
-    asm!("csrw sstatus, {}", in(reg) saved);
+    kunxarch::cpu::irq_restore(saved);
 }
 
 /// 输入设备：事件环形缓冲 + 阻塞读等待者。

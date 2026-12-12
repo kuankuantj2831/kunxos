@@ -99,10 +99,10 @@ unsafe fn dcache_clean(va: usize, len: usize) {
     let mut a = va & !63usize;
     let end = (va + len + 63) & !63usize;
     while a < end {
-        core::arch::asm!("fence iorw, iorw");
+        kunxarch::cpu::fence_io();
         a += 64;
     }
-    core::arch::asm!("fence iorw, iorw");
+    kunxarch::cpu::fence_io();
 }
 
 // ==================== 正弦波 ====================

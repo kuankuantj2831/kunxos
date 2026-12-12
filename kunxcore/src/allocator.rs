@@ -1,6 +1,5 @@
 //! 物理页分配器：用位图管理 0x80000000 - 0xBFFFFFFF（1GB）物理内存。
 
-use core::arch::asm;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
 /// 管理的内存范围（1GB）
@@ -17,14 +16,11 @@ pub const TOTAL_PAGES: usize = (RAM_END - RAM_START) / PAGE_SIZE;
 /// 分配/释放全程屏蔽 IRQ，避免任务侧 `alloc_page`/`free_page` 的位图
 /// 读-改-写与 IRQ 侧（如 `net_virtio` used-ring 回收) 的并发破坏空闲链表。
 unsafe fn irq_save() -> u64 {
-    let d: u64;
-    asm!("csrr {}, sstatus", out(reg) d);
-    asm!("csrci sstatus, 2");
-    d
+    let d = kunxarch::cpu::irq_save();d
 }
 
 unsafe fn irq_restore(saved: u64) {
-    asm!("csrw sstatus, {}", in(reg) saved);
+    kunxarch::cpu::irq_restore(saved);
 }
 
 /// 位图：每个 u64 管理 64 页，1 = 已用，0 = 空闲
