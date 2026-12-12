@@ -9,7 +9,9 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::sbi;
+// 架构层：定时器编程与时间源已下沉到 kunxarch（kunxarch/src/{timer,time}.rs）。
+// 本模块现在只负责**多路复用策略**与 Sstc 探测，不再直接碰 CSR。
+use kunxarch::timer::Mode;
 
 // ==================== sstc（stimecmp 直编程） ====================
 //
@@ -45,14 +47,11 @@ unsafe fn probe_stimecmp() {
     );
 }
 
-/// 编程下一个定时器到期：stimecmp 快路径，SBI 回退。
+/// 编程下一个定时器到期。快路径（Sstc）与固件回退的分歧已由
+/// `kunxarch::timer::Mode` 承担，本函数只转交到期时刻。
 #[inline]
 fn program_deadline(stime: u64) {
-    if unsafe { STIMECMP_OK } != 0 {
-        unsafe { asm!("csrw 0x14d, {t}", t = in(reg) stime, options(nostack)) }; // stimecmp
-    } else {
-        sbi::set_timer(stime);
-    }
+    kunxarch::timer::set_deadline(stime);
 }
 
 /// 调度 tick 逻辑通道的 PLIC 外部中断号占位。
@@ -91,9 +90,13 @@ static mut CH2_ENABLED: bool = false;
 static mut TIMEBASE: u64 = 10_000_000;
 
 /// 写入 timebase 频率（启动路径解析 `/cpus/timebase-frequency` 后调用）。
+///
+/// 同时注入架构层：`kunxarch::time` 的微秒换算要用同一个频率，
+/// 两处不一致会导致「上层算 10ms、硬件等 1ms」这类隐性错位。
 pub fn set_timebase(hz: u64) {
     if hz > 0 {
         unsafe { TIMEBASE = hz };
+        kunxarch::time::set_frequency(hz);
     }
 }
 
@@ -102,12 +105,10 @@ pub fn frequency() -> u64 {
     unsafe { TIMEBASE }
 }
 
-/// 读取 `time` 计数器当前值（单调递增）。
+/// 读取 `time` 计数器当前值（单调递增）。实现见 `kunxarch::time::now`。
 #[inline]
 pub fn read_time() -> u64 {
-    let v: u64;
-    unsafe { asm!("csrr {}, time", out(reg) v, options(nostack)) };
-    v
+    kunxarch::time::now()
 }
 
 /// 当前时刻（微秒，基于 `time` 计数器），用于网络超时等需要真实时间的场景。
@@ -171,7 +172,14 @@ pub fn timer_ack() {
 /// 初始化定时器，使用默认 10ms 周期。
 pub fn timer_init() {
     unsafe { probe_stimecmp() };
-    if unsafe { STIMECMP_OK } != 0 {
+    // 把探测结论交给架构层：此后 program_deadline 不再自己分叉。
+    let mode = if unsafe { STIMECMP_OK } != 0 {
+        Mode::Direct
+    } else {
+        Mode::Firmware
+    };
+    kunxarch::timer::set_mode(mode);
+    if mode == Mode::Direct {
         crate::kinfo! { crate::uart_send_str("[timer] sstc stimecmp 直编程已启用（绕过 SBI ecall）\n"); }
     }
     timer_set_interval(10_000);
@@ -387,7 +395,7 @@ fn wdt_tick() {
                 "系统失去响应已自动重启",
                 "重启后若反复出现，请查看 /data/crash 崩溃报告并考虑重新刷机",
             );
-            crate::sbi::system_reset(); // 冷复位，不返回
+            kunxarch::firmware::reset(); // 冷复位，不返回
         }
     }
 }

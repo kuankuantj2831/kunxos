@@ -2875,13 +2875,13 @@ fn factor(s: &[u8], pos: &mut usize) -> Option<i32> {
 fn cmd_poweroff(_cmd: &Command, _sink: &mut Sink) {
     crate::uart_send_str("poweroff: 正在关机\n");
     // SBI SRST（shutdown）→ 旧式 shutdown → sifive test 器件（0x5555）兜底
-    crate::sbi::shutdown();
+    kunxarch::firmware::shutdown();
 }
 
 /// `reboot`：经 SBI 重启（QEMU `-no-reboot` 下等价退出）。
 fn cmd_reboot(_cmd: &Command, _sink: &mut Sink) {
     crate::uart_send_str("reboot: 系统重置\n");
-    crate::sbi::system_reset();
+    kunxarch::firmware::reset();
 }
 
 /// `head [-n N] [file]`：输出前 N 行（默认 10；无文件时读 stdin/管道）。

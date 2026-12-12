@@ -10,6 +10,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kunxarch"
+version = "0.1.0"
+
+[[package]]
 name = "kunxfont"
 version = "0.1.0"
 
@@ -33,6 +37,7 @@ name = "rust-kernel"
 version = "0.1.0"
 dependencies = [
  "kos",
+ "kunxarch",
  "kunxfont",
  "kunxhal",
  "kunxsec",

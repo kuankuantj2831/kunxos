@@ -218,8 +218,6 @@ mod fdt;
 mod fat32;
 mod fs_simple;
 mod fsops;
-mod plic;
-mod sbi;
 mod gpu_simple;
 mod virtio_gpu;
 mod virtio_gpu_protocol;
@@ -882,6 +880,17 @@ pub extern "C" fn rust_main() -> ! {
                 }
             }
         }
+        // ISA 扩展串：/cpus/cpu@0/riscv,isa（如 "rv64imafdc_zicbom_sstc"）。
+        // 注入架构层后，所有「有没有 V 扩展 / Sstc / Zicbom」的判断都变成
+        // 运行期问一次，而不是编译期假设——这是同 ISA 内换芯片能自适应的根。
+        if let Some(cpu0) = fdt
+            .node("/cpus/cpu@0")
+            .or_else(|| fdt.node("/cpus/cpu@1"))
+        {
+            if let Some(isa) = cpu0.prop_str(&fdt, "riscv,isa") {
+                kunxarch::cap::set_isa_string(isa);
+            }
+        }
         // fw_cfg（ramfb 帧缓冲配置通道）
         if let Some(fw) = fdt.find_compatible("qemu,fw-cfg-mmio") {
             if let Some((base, _)) = fw.reg(&fdt, 0) {
@@ -908,7 +917,7 @@ pub extern "C" fn rust_main() -> ! {
     // ===== 2. 用设备树信息初始化串口 =====
     uart_init(uart_base, uart_clk);
     // 电源控制钩子：HAL 平台后端经此取得 SBI 关机/重启实现（PSCI 的 RISC-V 等价物）
-    kunxhal::qemu_power_set_hooks(sbi::shutdown, sbi::system_reset);
+    kunxhal::qemu_power_set_hooks(kunxarch::firmware::shutdown, kunxarch::firmware::reset);
     uart_send_str("Hello from Rust kernel!\n");
 
     // ===== 2.05 SMP 多核：唤醒其余核心（QEMU PSCI） =====
@@ -1086,7 +1095,20 @@ pub extern "C" fn rust_main() -> ! {
     gfx_boot(fwcfg_base, &virtio_devs[..virtio_count]);
 
     // ===== 6. 初始化中断控制器与定时器 =====
-    plic::plic_init(plic_base);
+    kunxarch::irq::init(plic_base);
+    // 架构与能力自述：换一块芯片后，这一行就是「它到底支持什么」的第一手
+    // 证据（ISA 串来自 DTB，能力位由 kunxarch::cap 解析）。
+    kinfo! {
+        uart_send_str("[arch] ");
+        uart_send_str(kunxarch::cap::machine());
+        uart_send_str(" caps: ");
+        let mut caps = [0u8; 128];
+        let n = kunxarch::cap::describe(&mut caps);
+        if let Ok(s) = core::str::from_utf8(&caps[..n]) {
+            uart_send_str(s);
+        }
+        uart_send_str("\n");
+    }
     let virtio_kbd = virtio_input::init(&virtio_devs[..virtio_count]);
     kinfo! {
         if virtio_kbd {
@@ -1117,8 +1139,8 @@ pub extern "C" fn rust_main() -> ! {
     // 监督定时器（调度 tick + 动画帧）不走 PLIC（scause=5），由 SBI 编程；
     // 此处只使能外部设备中断（UART 等）。virtio 各设备 IRQ 由各自驱动
     // 探测时使能。
-    plic::plic_enable_irq(uart_irq);
-    plic::plic_set_priority(uart_irq, 0xA0);
+    kunxarch::irq::enable(uart_irq);
+    kunxarch::irq::set_priority(uart_irq, 0xA0);
 
     // ===== 8.5 启动期动画管线性能测试（仅 bootargs 含 "perftest" 时执行） =====
     // 默认跳过：该测试固定消耗约 1.5s 来宾时间（1s 120Hz 看门狗 + A/B/C 约 300 帧
@@ -1169,7 +1191,7 @@ pub extern "C" fn rust_main() -> ! {
             if h == boot {
                 continue;
             }
-            let r = sbi::hart_start(h as u64, park_addr, 0);
+            let r = kunxarch::cpu::start_secondary(h as u64, park_addr, 0);
             uart_send_str("[smp] hart_start ");
             print_dec(h as u64);
             uart_send_str(" → park r=");
@@ -2691,7 +2713,7 @@ pub extern "C" fn irq_fault_contain(
     uart_send_str(" stval=");
     print_hex(tval);
     if line != 0 {
-        crate::plic::plic_disable_irq(line);
+        kunxarch::irq::disable(line);
         uart_send_str("（已屏蔽该 IRQ 线，恢复被打断的任务）\n");
         crate::health::report_irq(
             true,

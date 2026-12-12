@@ -2109,12 +2109,12 @@ fn sys_reboot(f: &mut TrapFrame) -> i64 {
             crate::uart_send_str("[kernel] 通过 reboot(2) 关机\n");
             // 正常关机：清脏标志，下次启动不误报「异常关机」
             let _ = vfs::unlink("/data/.bootdirty");
-            crate::sbi::shutdown();
+            kunxarch::firmware::shutdown();
         }
         0x1234_567 => {
             crate::uart_send_str("[kernel] 通过 reboot(2) 重启\n");
             let _ = vfs::unlink("/data/.bootdirty");
-            crate::sbi::system_reset();
+            kunxarch::firmware::reset();
         }
         _ => EINVAL,
     }
@@ -3205,7 +3205,7 @@ fn sys_uname(f: &mut TrapFrame) -> i64 {
         write_cstr(buf + 65, "kunx");
         write_cstr(buf + 130, "1.0.0");
         write_cstr(buf + 195, "KunxOS riscv64");
-        write_cstr(buf + 260, "riscv64");
+        write_cstr(buf + 260, kunxarch::cap::machine());
         write_cstr(buf + 325, "(none)");
     }
     0

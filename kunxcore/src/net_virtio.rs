@@ -15,7 +15,6 @@ use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::allocator;
-use crate::plic;
 use crate::heap;
 use crate::interrupt;
 
@@ -487,9 +486,9 @@ pub fn init(devs: &[MmioDev]) -> bool {
 
     // 9. 注册中断并启用 GIC
     interrupt::register_handler(unsafe { IRQ }, irq_handler);
-    plic::plic_enable_irq(unsafe { IRQ });
-    plic::plic_set_priority(unsafe { IRQ }, 0x80);
-    plic::plic_set_target(unsafe { IRQ }, 0x01);
+    kunxarch::irq::enable(unsafe { IRQ });
+    kunxarch::irq::set_priority(unsafe { IRQ }, 0x80);
+    kunxarch::irq::set_target(unsafe { IRQ }, 0x01);
 
     true
 }

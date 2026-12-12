@@ -62,7 +62,13 @@ fn render(minor: u32) -> usize {
         let buf = &mut BUF;
         buf.fill(0);
         match minor {
-            VERSION_MINOR => push_str(buf, 0, "KunxOS 0.1.0 (riscv64) rust-kernel\n"),
+            VERSION_MINOR => {
+                // 架构串取自架构层，不写死：换 target 重编后 /proc/version
+                // 自动跟着变（此前硬编码 riscv64，aarch64 构建也会说谎）。
+                let mut pos = push_str(buf, 0, "KunxOS 0.1.0 (");
+                pos = push_str(buf, pos, kunxarch::cap::machine());
+                push_str(buf, pos, ") rust-kernel\n")
+            }
             UPTIME_MINOR => {
                 let pos = push_dec(buf, 0, crate::timer::now_us() / 1_000_000);
                 push_str(buf, pos, " seconds since boot\n")

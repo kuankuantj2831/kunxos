@@ -9,7 +9,6 @@
 //! （`mmu::init_secondary`）与定时器 → 进入调度器运行本核 idle 任务，由每核
 //! 定时器 tick 从全局就绪队列取任务（天然负载均衡）。
 
-use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// 每核栈大小（secondary 专用）。
@@ -26,11 +25,14 @@ pub static SECONDARY_STACKS: [u8; STACK_SIZE * MAX_SECONDARY] = [0; STACK_SIZE *
 #[no_mangle]
 pub static SCHED_READY: AtomicBool = AtomicBool::new(false);
 
-/// 当前 CPU 的 hartid（启动汇编写入 tp，此处读取）。
+/// 当前 CPU 的 hartid。
+///
+/// 实现已下沉到 `kunxarch::cpu::id`（RISC-V 读 `tp`、aarch64 读
+/// `MPIDR_EL1`）。此处保留同名包装是为了让 17 处调度/中断调用点不必
+/// 改动——「拓扑查询」这个语义属于调度器，不属于架构层。
+#[inline]
 pub fn cpu_id() -> u32 {
-    let hart: u64;
-    unsafe { asm!("mv {}, tp", out(reg) hart, options(nostack)) };
-    hart as u32
+    kunxarch::cpu::id()
 }
 
 /// 从设备树统计 CPU 数（`/cpus` 下 compatible = "riscv" 的节点数）。
@@ -95,7 +97,7 @@ pub extern "C" fn smp_secondary_main(cpu: u32) -> ! {
     // 本核地址翻译状态（satp + FS/SUM/MXR，每核 CSR）
     unsafe { crate::mmu::init_secondary() };
     // 本核 PLIC S 上下文（使能位图 + threshold）
-    crate::plic::plic_init_secondary();
+    kunxarch::irq::init_secondary();
     // 本核监督定时器：10ms 调度周期 + 调度 tick
     crate::timer::timer_init();
     crate::timer::timer_set_interval(10_000);

@@ -13,6 +13,9 @@ strict-dead-code = []
 [dependencies]
 kunxfont = { path = "../shared/font" }
 kunxhal = { path = "../kunxhal", default-features = false }
+# 架构抽象层：ISA 特化（核号/中断屏蔽/定时器/时间源/中断控制器/固件调用）
+# 全部收敛在这里，内核不再直接写 CSR 或 SBI ecall。见 docs/arch-layer.md。
+kunxarch = { path = "../kunxarch" }
 kunxwireless = { path = "../wireless" }
 kunxsec = { path = "../kunxsec" }
 kos = { path = "../kos", default-features = false }

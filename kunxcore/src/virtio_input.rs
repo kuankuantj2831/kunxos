@@ -10,7 +10,6 @@ use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::allocator;
-use crate::plic;
 use crate::input::{self, InputEvent};
 use crate::interrupt;
 use crate::net_virtio::MmioDev;
@@ -349,9 +348,9 @@ pub fn init(devs: &[MmioDev]) -> bool {
             1 => interrupt::register_handler(irq, irq_handler_1),
             _ => {}
         }
-        plic::plic_enable_irq(irq);
-        plic::plic_set_priority(irq, 0x90);
-        plic::plic_set_target(irq, 0x01);
+        kunxarch::irq::enable(irq);
+        kunxarch::irq::set_priority(irq, 0x90);
+        kunxarch::irq::set_target(irq, 0x01);
     }
     true
 }

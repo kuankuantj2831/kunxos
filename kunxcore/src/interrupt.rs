@@ -15,7 +15,6 @@
 
 use core::arch::asm;
 
-use crate::plic;
 use crate::syscall_table::TrapFrame;
 
 /// 中断处理函数类型。
@@ -81,9 +80,9 @@ unsafe fn storm_ep_record(irq: u32, n: u64) {
         irq,
         n,
         t_us: crate::timer::now_us(),
-        pend0: plic::plic_enable_read(0),
-        pend1: plic::plic_enable_read(1),
-        act0: plic::plic_enable_read(2),
+        pend0: kunxarch::irq::enable_state(0),
+        pend1: kunxarch::irq::enable_state(1),
+        act0: kunxarch::irq::enable_state(2),
         act1: 0,
         rpr: 0,
         pid: crate::process::current_pid(),
@@ -252,9 +251,9 @@ unsafe fn storm_probe(irq: u32) {
         crate::uart_send_str("[storm] irq=");
         crate::print_dec(irq as u64);
         crate::uart_send_str(" enable0=");
-        crate::print_hex(plic::plic_enable_read(0) as u64);
+        crate::print_hex(kunxarch::irq::enable_state(0) as u64);
         crate::uart_send_str(" enable1=");
-        crate::print_hex(plic::plic_enable_read(1) as u64);
+        crate::print_hex(kunxarch::irq::enable_state(1) as u64);
         crate::uart_send_str(" pid=");
         crate::print_dec(crate::process::current_pid() as u64);
         crate::uart_send_str("\n");
@@ -266,7 +265,7 @@ unsafe fn storm_probe(irq: u32) {
     // 风暴护栏（冷路径，每次 episode 只执行一次）：把风暴源从 PLIC 层禁用。
     // 只清一个 enable 位，其余中断照常投递，调度不受影响。
     if STORM_N == 200000 {
-        plic::plic_disable_irq(irq);
+        kunxarch::irq::disable(irq);
         crate::uart_send_str("[storm] 已屏蔽 irq=");
         crate::print_dec(irq as u64);
         crate::uart_send_str("（风暴护栏）\n");
@@ -284,7 +283,7 @@ unsafe fn storm_probe(irq: u32) {
 /// claim 直到无挂起（多源并发一次陷入全处理，减少异常往返）。
 fn external_irq_dispatch() {
     loop {
-        let irq = plic::plic_claim();
+        let irq = kunxarch::irq::claim();
         if irq == 0 || irq as usize >= MAX_IRQ {
             return;
         }
@@ -304,9 +303,9 @@ fn external_irq_dispatch() {
             crate::uart_send_str("[irq] 未处理的 IRQ ");
             crate::print_dec(irq as u64);
             crate::uart_send_str("，已在 PLIC 屏蔽\n");
-            plic::plic_disable_irq(irq);
+            kunxarch::irq::disable(irq);
         }
-        plic::plic_complete(irq);
+        kunxarch::irq::complete(irq);
     }
 }
 
