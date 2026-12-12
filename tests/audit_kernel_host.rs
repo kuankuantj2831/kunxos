@@ -27,6 +27,22 @@ const POLLNVAL: i16 = 32;
 const PPOLL_MAX: usize = 256;
 const MAX_EXEC_ARGS: usize = 8;
 const EXEC_STR_LEN: usize = 64;
+// 内核自 L2 第一档起把 CSR 汇编（中断开关 / 内存屏障）收敛到 kunxarch 门面，
+// 而被抽取的 linux_compat 函数里仍调用 kunxarch::cpu::*。宿主审计是单线程
+// 逻辑测试，屏障与中断开关没有对应物，桩为空操作即可。
+mod kunxarch {
+    pub mod cpu {
+        pub fn fence() {}
+        pub fn fence_io() {}
+        pub fn irq_disable() {}
+        pub fn irq_enable() {}
+        pub fn irq_save() -> u64 {
+            0
+        }
+        pub fn irq_restore(_saved: u64) {}
+    }
+}
+
 use process::FdKind;
 fn user_ok(a: u64, _: usize) -> bool { a > 4096 }
 fn user_ok_writable(a: u64, n: usize) -> bool { user_ok(a,n) }
@@ -78,6 +94,8 @@ mod vfs {
 fn uart_send_str(_: &str) {}
 #[path = "__PKG__"] mod pkg;
 mod vm {
+    #[allow(unused_imports)]
+    use super::kunxarch;
     type MapFlags = u64;
     type PhysAddr = usize;
     #[repr(C, align(4096))]
@@ -86,6 +104,8 @@ mod vm {
     __VM__
 }
 mod output_buffer {
+    #[allow(unused_imports)]
+    use super::kunxarch;
     use super::vm;
     fn current_root() -> usize { 0 }
     struct Rec { flags: u64, paddr: usize }
